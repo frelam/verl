@@ -1022,9 +1022,11 @@ class TestRepetitionPenalty:
         assert res["score"] == pytest.approx(0.5)
 
     def test_heavy_repetition_hits_floor(self):
+        # D34: a positive score can no longer be pushed below _LOOP_POS_FLOOR, so a correct
+        # answer buried in a death loop still outranks a clean wrong answer (0.0).
         gt = json.dumps({"answer": "6", "task": "maze"})
         res = compute_score("logic_reasoning_gym", think_wrap("6", think=f" {_loop(65)} "), gt)
-        assert res["score"] == -1.0
+        assert res["score"] == pytest.approx(0.05)
 
     def test_wrong_and_degenerate_also_floored(self):
         # The penalty is correctness-agnostic: a degenerate miss goes below 0.
@@ -1034,11 +1036,12 @@ class TestRepetitionPenalty:
 
     def test_repeated_answer_block_like_reported_case(self):
         # The reported dump: a correct <answer> fence pasted over and over.
+        # D34 keeps it above a clean wrong answer via _LOOP_POS_FLOOR.
         seq = "7 2 2 6 7 4 4 3 7 5 5 8 9 2 6 0 0 2 6 6 7 4 4 9 7 5 7 3 0 4"
         gt = json.dumps({"answer": seq, "task": "maze"})
         response = "\n".join(["```", f"<answer>{seq}</answer>", "```"] * 30)
         res = compute_score("logic_reasoning_gym", think_wrap(response), gt)
-        assert res["score"] == -1.0
+        assert res["score"] == pytest.approx(0.05)
 
     def test_fifteen_copies_still_free(self):
         # 15 copies loop every block-internal 5-gram exactly 15 times: the

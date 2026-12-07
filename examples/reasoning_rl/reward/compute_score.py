@@ -149,6 +149,7 @@ import itertools
 import json
 import logging
 import math
+import os
 import re
 from collections import Counter
 from decimal import ROUND_HALF_UP, Decimal
@@ -2052,6 +2053,58 @@ _REP_RATIO = 50
 _REP_STEP = 0.1
 _REP_STEP_PER = 10
 _REP_FLOOR = -1.0
+# --- degenerate-loop handling (D34) -----------------------------------------------------------
+# The n-gram penalty above is unbounded and sequence-level: a *correct* answer wrapped in a
+# "Wait ... Wait" death loop scores 1.0 - penalty and floors at -1.0, i.e. BELOW a clean wrong
+# answer (0.0). GRPO then teaches "commit early, even if wrong" instead of "do not loop", and the
+# -1 advantage is broadcast over every token of a 20k-token trajectory, so it cannot localise the
+# loop either. Loop rows now get one fixed, bounded deduction instead, which keeps the ordering
+# correct > correct+loop > clean wrong > wrong+loop. Env-tunable; 0 disables the special case.
+_LOOP_PENALTY = float(os.getenv("VERL_LOOP_PENALTY", "0.2"))
+_LOOP_POS_FLOOR = float(os.getenv("VERL_LOOP_POS_FLOOR", "0.05"))
+_LOOP_MIN_REPEAT = int(os.getenv("VERL_LOOP_MIN_REPEAT", "12"))
+
+
+def _find_loop_start(text: str) -> int | None:
+    """Char offset where a degenerate repetition run starts, or None.
+
+    Conservative on purpose: only long consecutive runs count, so ordinary "wait, let me check"
+    style self-correction is untouched. Two shapes are caught:
+      * the same short word/phrase repeated >= ``_LOOP_MIN_REPEAT`` times in a row;
+      * the same 2..12-word n-gram repeated 6+ times back-to-back.
+    """
+    words = list(re.finditer(r"\S+", text))
+    if len(words) < _LOOP_MIN_REPEAT:
+        return None
+    starts: list[int] = []
+    # 1) single token repeated
+    run = 1
+    for i in range(1, len(words)):
+        if words[i].group() == words[i - 1].group():
+            run += 1
+            if run == _LOOP_MIN_REPEAT:
+                starts.append(words[i - run + 1].start())
+        else:
+            run = 1
+    # 2) n-gram repeated
+    toks = [w.group() for w in words]
+    for n in range(2, 13):
+        if len(toks) < n * 6:
+            break
+        i = 0
+        while i + n * 6 <= len(toks):
+            span = toks[i : i + n]
+            rep = 1
+            j = i + n
+            while j + n <= len(toks) and toks[j : j + n] == span:
+                rep += 1
+                j += n
+            if rep >= 6:
+                starts.append(words[i].start())
+                i = j
+            else:
+                i += 1
+    return min(starts) if starts else None
 
 
 def _rep_threshold(total_ngrams: int) -> int:
@@ -2072,7 +2125,18 @@ def _repetition_penalty(text: str) -> float:
 
 
 def _repetition_adjusted(solution_str: str, score: float) -> float:
-    return max(score - _repetition_penalty(solution_str), _REP_FLOOR)
+    """Loop-aware adjustment that preserves the correctness ordering.
+
+    * clean text: the historical n-gram penalty applies, but a *positive* score can never drop
+      below ``_LOOP_POS_FLOOR`` (a long correct answer must still beat a clean wrong answer);
+    * detected death loop: one fixed deduction of ``_LOOP_PENALTY`` instead of the unbounded
+      n-gram sum, so a correct-but-looping rollout lands at ~0.8 and a looping wrong one just
+      below 0 — never at the -1 floor that used to invert the ranking.
+    """
+    pen = _LOOP_PENALTY if _find_loop_start(solution_str) is not None else _repetition_penalty(solution_str)
+    if score > 0:
+        return max(score - pen, _LOOP_POS_FLOOR)
+    return max(score - pen, _REP_FLOOR)
 
 
 # ---------------------------------------------------------------------------

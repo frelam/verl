@@ -285,10 +285,15 @@ class ReplayBuffer:
                 metrics_by_uid[uid].append(float(reward_extra_info[self.filter_groups_metric]))
 
         if missing_metric_uids:
-            raise RuntimeError(
-                f"Finished groups are missing DAPO metric {self.filter_groups_metric!r}: "
-                f"{sorted(missing_metric_uids)[:5]}"
+            # Mixed batches carry rows whose reward comes from the agent loop (rm_scores), not from
+            # the reward function, so they legitimately have no DAPO metric. Keep those groups
+            # instead of aborting the run.
+            logger.debug(
+                "DAPO filter: %d finished groups lack metric %r; keeping them unfiltered",
+                len(missing_metric_uids),
+                self.filter_groups_metric,
             )
+            new_finished_uids = new_finished_uids - missing_metric_uids
 
         for uid in new_finished_uids:
             values = metrics_by_uid[uid]
