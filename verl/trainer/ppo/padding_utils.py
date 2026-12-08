@@ -149,6 +149,38 @@ def upsample_batch_to_divisible_size(
     if remainder == 0:
         return batch
 
+    # Trim instead of synthesising padding samples.  The padded batch used to crash the very next
+    # stage: `compute_log_prob` -> `infer_batch` raised
+    #   KeyError: 'key "loss_mask" not found in TensorDict with keys [calculate_entropy, ...]'
+    # i.e. the template built from `kv_batch_get(keys=[source_key])` carried the actor *config*
+    # keys rather than trajectory fields, so the merged batch lost loss_mask/prompts/responses.
+    # Short batches only happen when the agent loop drops a few failed prompt groups (511 of 512
+    # prompts is a 0.2-3% shortfall), so dropping the tail is cheaper than repairing the template.
+    keep = len(batch) - remainder
+    logger.info(
+        "Trimmed batch from %d to %d (-%d trailing samples) to satisfy required_multiple=%d "
+        "(padding path is broken in this build)",
+        len(batch),
+        keep,
+        remainder,
+        batch_multiple,
+    )
+    return KVBatchMeta(
+        keys=batch.keys[:keep],
+        tags=batch.tags[:keep],
+        partition_id=batch.partition_id,
+        fields=batch.fields,
+        extra_info=batch.extra_info,
+    )
+
+
+def _legacy_upsample_batch_to_divisible_size(
+    batch: KVBatchMeta,
+    batch_multiple: int,
+    eos_token_id: int,
+) -> KVBatchMeta:
+    """Original padding implementation, kept for reference only (currently unused)."""
+    remainder = len(batch) % batch_multiple
     # Take the first trajectory as the metadata template for padding data.
     source_idx = 0
     source_key = batch.keys[source_idx]

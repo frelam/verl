@@ -981,6 +981,12 @@ def process_validation_metrics(
                 # skip empty or string values
                 if not var_vals or isinstance(var_vals[0], str):
                     continue
+                # Mixed benchmark sets do not share the same extra_info keys, so the trainer
+                # back-fills unseen keys with None; np.mean over an all-None list raises
+                # "unsupported operand type(s) for +: 'NoneType' and 'NoneType'" and kills val.
+                var_vals = [v for v in var_vals if v is not None]
+                if not var_vals:
+                    continue
 
                 # compute mean and std
                 n_resps = len(var_vals)

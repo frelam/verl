@@ -400,6 +400,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             num_preempted=0,
         )
         min_global_steps, max_global_steps = None, None
+        abort_retries = 0
+        # ~30 s of aborts before a request is declared unsalvageable; the sample is then returned
+        # with stop_reason="aborted" and dropped by the caller instead of hanging the rollout step.
+        max_abort_retries = int(os.getenv("VERL_MAX_ABORT_RETRIES", "30"))
 
         while True:
             # 1. generate tokens
@@ -451,6 +455,21 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             if hasattr(self.config, "async_training") and not self.config.async_training.partial_rollout:
                 should_retry = False
             if output.stop_reason not in ("aborted", "abort") or not should_retry:
+                break
+
+            # Bound the retry loop. In sync mode the weights do not change during a step, so a
+            # request that keeps coming back "aborted" (KV-cache pressure on 24k prompts, or a
+            # sequence that no longer fits max_model_len after several tool turns) never recovers:
+            # it used to spin here one second at a time forever, which stalled a whole rollout step
+            # (observed: 141/512 prompts alive for >80 min, engines busy, zero completions).
+            abort_retries += 1
+            if abort_retries > max_abort_retries:
+                logger.warning(
+                    "[llm_server] request %s aborted %d times, giving up (stop_reason=aborted)",
+                    request_id,
+                    abort_retries,
+                )
+                final_output.stop_reason = "aborted"
                 break
 
             await asyncio.sleep(1)

@@ -1,0 +1,27 @@
+# Canonical config for exp2 (mixed-data GRPO). Rewritten by opd_merge/switch_to_c.sh at step 30.
+# Dataset C = option-B shards + Omni-MATH + NuminaMath-1.5 competition geometry/NT/combinatorics.
+export RUN_NAME=mixed_rl_b_512_lr35
+export ACTOR_LR=1.75e-6
+export CLIP_LOW=0.2
+export CLIP_HIGH=0.28
+export LOSS_AGG_MODE=token-mean
+export TRAIN_BATCH_SIZE=512
+export PPO_MINI_BATCH_SIZE=128
+export ROLLOUT_N=16
+export VAL_N=4
+export VAL_TOP_K=20
+export MAX_RESPONSE_LENGTH=24576
+export ULYSSES_SP=4
+export PPO_TOK=20480
+export DATA_ROWS='56938'
+export DATA_DIR=/opt/huawei/dataset/lhy/reasoning_RL/data/opd_merge_c
+export SH=/opt/huawei/dataset/lhy/reasoning_RL/data/opd_merge_c/shard
+export TRAIN_FILES=/opt/huawei/dataset/lhy/reasoning_RL/data/opd_merge_c/shard/part-00.parquet,/opt/huawei/dataset/lhy/reasoning_RL/data/opd_merge_c/shard/part-01.parquet,/opt/huawei/dataset/lhy/reasoning_RL/data/opd_merge_c/shard/part-02.parquet,/opt/huawei/dataset/lhy/reasoning_RL/data/opd_merge_c/shard/part-03.parquet,/opt/huawei/dataset/lhy/reasoning_RL/data/opd_merge_c/shard/part-04.parquet
+export VAL_FILES=/opt/huawei/dataset/lhy/reasoning_RL/data/opd_merge_c/val_aime.parquet,/opt/huawei/dataset/lhy/reasoning_RL/data/opd_merge_c/val_humaneval.parquet,/opt/huawei/dataset/lhy/reasoning_RL/data/opd_merge_c/val_bfcl.parquet
+export TOTAL_STEPS=142
+export SAVE_FREQ=5
+export TEST_FREQ=5
+export ROLLOUT_GPU_MEM_UTIL=0.55
+export ROLLOUT_MAX_SEQS=128
+export ROLLOUT_MAX_BATCHED_TOKENS=32768
+export AGENT_WORKERS=32
