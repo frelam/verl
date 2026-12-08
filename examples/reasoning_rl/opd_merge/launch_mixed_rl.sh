@@ -75,6 +75,14 @@ clip_low=${CLIP_LOW:-0.2}
 clip_high=${CLIP_HIGH:-0.5}
 loss_agg=${LOSS_AGG_MODE:-token-mean}
 nccl_timeout=${NCCL_TIMEOUT:-7200}
+# Linear LR warmup (optimiser steps, i.e. one per training step: the scheduler is stepped
+# on the last mini-batch of each step). Needed because this checkpoint stores no optimizer
+# state, so every resume re-initialises Adam's moments.
+lr_warmup_steps=${LR_WARMUP_STEPS:-0}
+# 1-indexed warmup: the first update of a fresh optimizer would otherwise run at lr=0, which
+# wastes a 512-prompt batch. Matches the original stage8 patch, which hard-coded this in
+# get_constant_schedule_with_warmup; it is now driven by optim.zero_indexed_step.
+zero_indexed_step=${ZERO_INDEXED_STEP:-false}
 
 SMOKE=${SMOKE:-0}
 if [ "$SMOKE" = "1" ]; then
@@ -114,9 +122,9 @@ REWARD=(
     reward.custom_reward_function.path="$reward_path"
     reward.custom_reward_function.name=compute_score
     reward.reward_manager.name=naive
-    +reward.custom_reward_function.reward_kwargs.length_penalty_targets_path="$ROOT/data/reasoning_rl/final_halluc_stage6/length_targets.json"
-    +reward.custom_reward_function.reward_kwargs.length_penalty_coef=0.1
-    +reward.custom_reward_function.reward_kwargs.length_penalty_max=0.3
+    +reward.custom_reward_function.reward_kwargs.length_penalty_targets_path="${LEN_TARGETS:-$ROOT/opd_merge/length_targets_stage8.json}"
+    +reward.custom_reward_function.reward_kwargs.length_penalty_coef=${LEN_COEF:-0.18}
+    +reward.custom_reward_function.reward_kwargs.length_penalty_max=${LEN_MAX:-0.3}
 )
 
 TRAINER=(
@@ -170,11 +178,14 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     data.filter_overlong_prompts=False \
     data.return_raw_chat=True \
     data.dataloader_num_workers=0 \
+    data.seed=${DATA_SEED:-1} \
     actor_rollout_ref.model.path="$MODEL_PATH" \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.actor.strategy=fsdp2 \
     actor_rollout_ref.actor.optim.lr=${actor_lr} \
+    actor_rollout_ref.actor.optim.lr_warmup_steps=${lr_warmup_steps} \
+    actor_rollout_ref.actor.optim.zero_indexed_step=${zero_indexed_step} \
     actor_rollout_ref.actor.optim.weight_decay=${weight_decay} \
     actor_rollout_ref.actor.ppo_mini_batch_size=${ppo_mini_batch_size} \
     actor_rollout_ref.actor.ppo_epochs=1 \

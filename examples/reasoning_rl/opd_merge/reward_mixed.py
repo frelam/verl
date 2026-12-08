@@ -35,25 +35,38 @@ except Exception:  # noqa: BLE001
     _B = None
 
 
+def _with_aux(payload, solution_str):
+    """Guarantee the length-penalty aux keys on every row.
+
+    ``reward_loop`` takes the aux key set from the first sample of a batch, so a single tool/bench
+    row without ``length_chars/length_target/length_penalty`` would drop the keys for the whole
+    batch (or crash the collation)."""
+    out = dict(payload) if isinstance(payload, dict) else {"score": float(payload or 0.0)}
+    out.setdefault("length_chars", len(solution_str or ""))
+    out.setdefault("length_target", 0)
+    out.setdefault("length_penalty", 0.0)
+    return out
+
+
 def compute_score(data_source=None, solution_str=None, ground_truth=None, extra_info=None, **kwargs):
     # Capability benchmarks are graded here, not by the training reward: they use formats the
     # training graders do not support (HumanEval's call-based check(), BFCL's call string).
     ds = str(data_source or "")
     if _B is not None and ds.startswith("bench_code"):
-        return {"score": _B.humaneval_score(solution_str or "", str(ground_truth))}
+        return _with_aux({"score": _B.humaneval_score(solution_str or "", str(ground_truth))}, solution_str)
     if _B is not None and ds.startswith("bench_toolcall"):
-        return {"score": _B.bfcl_score(solution_str or "", str(ground_truth))}
+        return _with_aux({"score": _B.bfcl_score(solution_str or "", str(ground_truth))}, solution_str)
     if _H is None:
-        return 0.0
+        return _with_aux({"score": 0.0}, solution_str)
     # Train rows carry data_source="reason"; validation rows carry "reason_aime24",
     # "reason_deepmath", ... so that _validate() can report per-set val-core keys.
     if not str(data_source or "").startswith("reason"):
-        return 0.0
+        return _with_aux({"score": 0.0}, solution_str)
     src = ""
     if isinstance(extra_info, dict):
         src = extra_info.get("orig_data_source") or ""
     if not src:
-        return 0.0
+        return _with_aux({"score": 0.0}, solution_str)
     try:
         res = _H.compute_score(
             src,
@@ -62,6 +75,6 @@ def compute_score(data_source=None, solution_str=None, ground_truth=None, extra_
             extra_info,
             **kwargs,
         )
-        return res
+        return _with_aux(res, solution_str)
     except Exception:  # noqa: BLE001 — mirror the manager's score-0-on-error policy
-        return 0.0
+        return _with_aux({"score": 0.0}, solution_str)

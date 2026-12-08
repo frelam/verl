@@ -394,7 +394,10 @@ def _safe_float_expr(expr) -> float | None:
         pass
     try:
         value = float(expr)
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # noqa: BLE001
+        # sympy's evalf can raise KeyError (seen: "KeyError: 'cot'") on exotic nodes; a bad
+        # answer must score 0, not abort the whole verifier (which zeroes a possibly-correct
+        # trajectory, e.g. math_geometry).
         return None
     return value if math.isfinite(value) else None
 
@@ -2061,6 +2064,13 @@ _REP_FLOOR = -1.0
 # loop either. Loop rows now get one fixed, bounded deduction instead, which keeps the ordering
 # correct > correct+loop > clean wrong > wrong+loop. Env-tunable; 0 disables the special case.
 _LOOP_PENALTY = float(os.getenv("VERL_LOOP_PENALTY", "0.2"))
+# A death loop that still ends on the right answer is usually *productive*: on the s80 val set,
+# 26/240 samples recovered a wrong first \boxed{} into a correct final one, while 1/240 lost a
+# correct first answer to a later re-box. Charging the full loop penalty to those recoveries
+# teaches "commit early, even if wrong" — the exact behaviour the D34 block below was written to
+# avoid. So the deduction is split: a looped-but-correct rollout pays a small toll, a looped-wrong
+# one keeps the full charge. Ordering stays correct > correct+loop > clean wrong > wrong+loop.
+_LOOP_PENALTY_CORRECT = float(os.getenv("VERL_LOOP_PENALTY_CORRECT", "0.15"))
 _LOOP_POS_FLOOR = float(os.getenv("VERL_LOOP_POS_FLOOR", "0.05"))
 _LOOP_MIN_REPEAT = int(os.getenv("VERL_LOOP_MIN_REPEAT", "12"))
 
@@ -2133,10 +2143,68 @@ def _repetition_adjusted(solution_str: str, score: float) -> float:
       n-gram sum, so a correct-but-looping rollout lands at ~0.8 and a looping wrong one just
       below 0 — never at the -1 floor that used to invert the ranking.
     """
-    pen = _LOOP_PENALTY if _find_loop_start(solution_str) is not None else _repetition_penalty(solution_str)
+    looped = _find_loop_start(solution_str) is not None
+    if looped:
+        # split by outcome: surviving a loop is worth something, grinding a wrong answer is not
+        pen = _LOOP_PENALTY_CORRECT if score > 0 else _LOOP_PENALTY
+    else:
+        pen = _repetition_penalty(solution_str)
     if score > 0:
         return max(score - pen, _LOOP_POS_FLOOR)
     return max(score - pen, _REP_FLOOR)
+
+
+# ---------------------------------------------------------------------------
+# verifier-health counters
+# ---------------------------------------------------------------------------
+# A verifier bug must never be invisible: the dispatcher turns any escaping exception into
+# ``score 0``, which looks exactly like a wrong answer in the training metrics. These counters
+# make the failure rate per domain visible: every event is flushed to
+# ``<reasoning_RL>/logs/reward_crash/reward_crash_<pid>.json`` (one file per reward worker) and a
+# summary line is logged at most every ``VERL_CRASH_SUMMARY_S`` seconds, so grep'ing the trainer
+# log is enough to notice a new bug class.
+import time as _time
+
+_CRASH_COUNTS: dict[str, int] = {}
+_CRASH_FIRST: dict[str, float] = {}
+_CRASH_LAST_SUMMARY = 0.0
+_CRASH_SUMMARY_EVERY = float(os.getenv("VERL_CRASH_SUMMARY_S", "600"))
+_CRASH_DIR = os.getenv(
+    "VERL_CRASH_LOG_DIR",
+    os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))))),
+        "logs", "reward_crash",
+    ),
+)
+
+
+def _reward_health(kind: str, data_source, exc: BaseException | None = None) -> None:
+    """Count one scoring event by ``kind``/domain, then publish it (file + throttled summary)."""
+    global _CRASH_LAST_SUMMARY
+    domain = str(data_source or "?").split("_")[0] or "?"
+    key = f"{kind}:{domain}"
+    _CRASH_COUNTS[key] = _CRASH_COUNTS.get(key, 0) + 1
+    _CRASH_FIRST.setdefault(key, _time.time())
+    now = _time.time()
+    try:
+        os.makedirs(_CRASH_DIR, exist_ok=True)
+        path = os.path.join(_CRASH_DIR, f"reward_crash_{os.getpid()}.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"pid": os.getpid(), "updated": now,
+                       "counts": _CRASH_COUNTS, "first_seen": _CRASH_FIRST}, fh)
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001 — accounting must never break scoring
+        pass
+    if now - _CRASH_LAST_SUMMARY >= _CRASH_SUMMARY_EVERY:
+        _CRASH_LAST_SUMMARY = now
+        logger.warning(
+            "[reward-health] pid=%d total=%d %s%s",
+            os.getpid(), sum(_CRASH_COUNTS.values()),
+            " ".join(f"{k}={v}" for k, v in sorted(_CRASH_COUNTS.items())),
+            "" if exc is None else f" last={kind}:{domain}:{type(exc).__name__}",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2174,8 +2242,10 @@ def compute_score(
     copy is right.
     """
     if not format_ok(solution_str):
+        _reward_health("format", data_source)
         return {"score": _repetition_adjusted(solution_str, 0.0)}
     if not data_source.startswith(("math", "code", "logic", "stem", "if", "bbh")):
+        _reward_health("unrouted", data_source)
         raise NotImplementedError(f"Reward function is not implemented for {data_source=}")
     try:
         if data_source.startswith("math"):
@@ -2192,7 +2262,8 @@ def compute_score(
             score = verify_bbh(solution_str, ground_truth, data_source)
         else:  # if_*
             score = _if_score(solution_str, ground_truth)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 — score 0, but never silently
         logger.exception("[reasoning_rl] verifier crashed for %s; scoring 0", data_source)
+        _reward_health("crash", data_source, exc)
         return {"score": _repetition_adjusted(solution_str, 0.0)}
     return {"score": _repetition_adjusted(solution_str, float(score))}

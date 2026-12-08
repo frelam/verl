@@ -10,6 +10,7 @@ Both return a plain float so ``reward_mixed`` can hand them straight to the rewa
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -62,6 +63,32 @@ def humaneval_score(solution_str: str, ground_truth: str, timeout: int = 10) -> 
 _CALL = re.compile(r"^\s*([A-Za-z_][\w.]*)\s*\((.*)\)\s*$", re.S)
 
 
+def _literal(v):
+    """Best-effort literal for one call-string argument: list/dict/bool/number, else the string.
+
+    BFCL ground truths are call strings, so ``coordinates=[90.00, 0.00]`` is a *list* argument and
+    ``adjust_for_inflation=true`` a bool. Leaving them as raw strings made every list/bool-valued
+    call a false negative (model emits ``[90.0, 0.0]``, gt kept ``'[90.00, 0.00]'``).
+    """
+    s = str(v).strip().strip("'\" ")
+    if not s:
+        return s
+    for parser in (json.loads, ast.literal_eval):
+        try:
+            return parser(s)
+        except Exception:
+            pass
+    low = s.lower()
+    if low in ("true", "false"):
+        return low == "true"
+    if low in ("none", "null"):
+        return None
+    try:
+        return float(s)
+    except Exception:
+        return s
+
+
 def _split_args(argstr: str) -> dict:
     """Parse ``a=1, b='x', c=[1,2]`` into a dict (best effort, no nested-call support)."""
     out, depth, cur, key = {}, 0, "", None
@@ -72,7 +99,7 @@ def _split_args(argstr: str) -> dict:
             depth -= 1
         if ch == "," and depth == 0:
             if key is not None:
-                out[key] = cur
+                out[key] = _literal(cur)
             key, cur = None, ""
             continue
         if ch == "=" and depth == 0 and key is None:
@@ -80,7 +107,7 @@ def _split_args(argstr: str) -> dict:
             continue
         cur += ch
     if key is not None:
-        out[key] = cur
+        out[key] = _literal(cur)
     return out
 
 
@@ -101,12 +128,22 @@ def _parse_expected(gt: str) -> tuple[str, dict]:
 
 
 def _loose_eq(a, b) -> bool:
-    sa, sb = str(a).strip().strip("'\" "), str(b).strip().strip("'\" ")
+    # numeric first: covers '42' vs 42.0 and '90.00' vs '90.0'
     try:
-        fa, fb = float(sa), float(sb)
+        fa, fb = float(str(a).strip().strip("'\" ")), float(str(b).strip().strip("'\" "))
         return abs(fa - fb) <= max(1e-3, 1e-3 * max(abs(fa), abs(fb)))
     except Exception:
         pass
+    la, lb = _literal(a), _literal(b)
+    if isinstance(la, (list, tuple)) and isinstance(lb, (list, tuple)):
+        return len(la) == len(lb) and all(_loose_eq(x, y) for x, y in zip(la, lb))
+    if isinstance(la, dict) and isinstance(lb, dict):
+        return set(la) == set(lb) and all(_loose_eq(la[k], lb[k]) for k in la)
+    if isinstance(la, bool) or isinstance(lb, bool):
+        return bool(la) == bool(lb)
+    if isinstance(la, (int, float)) and isinstance(lb, (int, float)):
+        return abs(la - lb) <= max(1e-3, 1e-3 * max(abs(la), abs(lb)))
+    sa, sb = str(a).strip().strip("'\" "), str(b).strip().strip("'\" ")
     return re.sub(r"\s+", "", sa).lower() == re.sub(r"\s+", "", sb).lower()
 
 

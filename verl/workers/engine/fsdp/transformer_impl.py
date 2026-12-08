@@ -500,7 +500,11 @@ class FSDPEngine(BaseEngine):
             print(f"Total steps: {total_steps}, num_warmup_steps: {num_warmup_steps}")
 
         if lr_scheduler_type == "constant":
-            lr_scheduler = get_constant_schedule_with_warmup(optimizer=optimizer, num_warmup_steps=num_warmup_steps)
+            lr_scheduler = get_constant_schedule_with_warmup(
+                optimizer=optimizer,
+                num_warmup_steps=num_warmup_steps,
+                zero_indexed_step=zero_indexed_step,
+            )
         elif lr_scheduler_type == "cosine":
             lr_scheduler = get_cosine_schedule_with_warmup(
                 optimizer=optimizer,

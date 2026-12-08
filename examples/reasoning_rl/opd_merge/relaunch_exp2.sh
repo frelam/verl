@@ -33,30 +33,42 @@ if [ -n "${RESUME_FROM:-}" ]; then
 elif [ -d "$CKPT_ROOT" ] && ls -d "$CKPT_ROOT"/global_step_* >/dev/null 2>&1; then
     CK=$(ls -d "$CKPT_ROOT"/global_step_* | sort -V | tail -1)
 else
-    CK=$ROOT/checkpoints_mixed_rl/mixed_rl_1204_lr5e6_32c/global_step_20
+    # No checkpoint of this run yet: cold-start from MODEL_PATH (e.g. a merged HF export of
+    # the previous lineage's last step). Keeps the guardian usable for 32->16 card moves.
+    CK=""
 fi
-[ -d "$CK" ] || { echo "ERROR: no checkpoint to resume from ($CK)" >&2; exit 1; }
-STEP=$(basename "$CK" | sed 's/global_step_//')
+if [ -n "$CK" ]; then
+    [ -d "$CK" ] || { echo "ERROR: no checkpoint to resume from ($CK)" >&2; exit 1; }
+    STEP=$(basename "$CK" | sed 's/global_step_//')
+else
+    STEP=0
+fi
 EPOCH_STEPS=$(( (DATA_ROWS + BS - 1) / BS ))
 TOTAL=${TOTAL_STEPS:-$((STEP + EPOCH_STEPS))}
 
+if [ -n "$CK" ]; then
+    RESUME_ENV=(RESUME_MODE=resume_path RESUME_FROM_PATH="$CK")
+else
+    RESUME_ENV=(RESUME_MODE=disable MODEL_PATH="${MODEL_PATH:?cold start needs MODEL_PATH}")
+fi
+
 CMD=(env
-    RUN_NAME="$RUN_NAME" NNODES=2
+    RUN_NAME="$RUN_NAME" NNODES="${NNODES:-2}" TOTAL_NPUS="${TOTAL_NPUS:-16}"
     DATA_DIR="$DATA_DIR"
     TRAIN_FILES="$TRAIN_FILES"
     VAL_FILES="$VAL_FILES"
     TEST_FREQ="${TEST_FREQ:-5}" VAL_BEFORE_TRAIN=True VAL_TOP_K="${VAL_TOP_K:-20}" VAL_N="${VAL_N:-2}" LOG_VAL_GENERATIONS="${LOG_VAL_GENERATIONS:-2}"
     VAL_DUMP_DIR="$ROOT/eval_runs/$RUN_NAME/val_generations"
-    RESUME_MODE=resume_path RESUME_FROM_PATH="$CK"
+    "${RESUME_ENV[@]}"
     MAX_RESPONSE_LENGTH="${MAX_RESPONSE_LENGTH:-24576}" ULYSSES_SP="${ULYSSES_SP:-4}" PPO_MAX_TOKEN_PER_GPU="$PPO_TOK"
     TRAIN_BATCH_SIZE="$BS" PPO_MINI_BATCH_SIZE="$MINI" ROLLOUT_N="${ROLLOUT_N:-32}"
-    ACTOR_LR="${ACTOR_LR:-5e-6}" CLIP_LOW="${CLIP_LOW:-0.2}" CLIP_HIGH="${CLIP_HIGH:-0.5}" LOSS_AGG_MODE="${LOSS_AGG_MODE:-token-mean}"
+    ACTOR_LR="${ACTOR_LR:-5e-6}" LR_WARMUP_STEPS="${LR_WARMUP_STEPS:-0}" CLIP_LOW="${CLIP_LOW:-0.2}" CLIP_HIGH="${CLIP_HIGH:-0.5}" LOSS_AGG_MODE="${LOSS_AGG_MODE:-token-mean}"
     ROLLOUT_GPU_MEM_UTIL="${ROLLOUT_GPU_MEM_UTIL:-0.55}" ROLLOUT_MAX_SEQS="${ROLLOUT_MAX_SEQS:-128}"
     ROLLOUT_MAX_BATCHED_TOKENS="${ROLLOUT_MAX_BATCHED_TOKENS:-32768}" AGENT_WORKERS="${AGENT_WORKERS:-32}"
     SAVE_FREQ="${SAVE_FREQ:-5}" TOTAL_STEPS="$TOTAL" TOTAL_EPOCHS=1
     bash opd_merge/launch_mixed_rl.sh)
 
-echo "[$(date '+%F %T')] run=$RUN_NAME resume=$CK step=$STEP bs=$BS mini=$MINI total=$TOTAL ppo_tok=$PPO_TOK lr=${ACTOR_LR:-5e-6} clip_high=${CLIP_HIGH:-0.5}"
+echo "[$(date '+%F %T')] run=$RUN_NAME resume=${CK:-COLD:${MODEL_PATH:-}} step=$STEP bs=$BS mini=$MINI total=$TOTAL ppo_tok=$PPO_TOK lr=${ACTOR_LR:-5e-6} warmup=${LR_WARMUP_STEPS:-0} clip_high=${CLIP_HIGH:-0.5} nodes=${NNODES:-2}x${TOTAL_NPUS:-16}"
 if [ "${DRY:-0}" = "1" ]; then
     printf '%q ' "${CMD[@]}"; echo
     exit 0
