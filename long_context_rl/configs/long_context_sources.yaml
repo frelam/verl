@@ -1,0 +1,33 @@
+# Reproducible starter corpus for long-context retrieval tasks.
+#
+# English and Chinese Wikipedia are available in this pinned dataset revision. The revision and license metadata were checked against the Hugging Face dataset API
+# on 2026-12-14. Wikimedia text has attribution/share-alike obligations. Keep title,
+# URL, revision, and this manifest with derived datasets. Verify the terms for your
+# organization's training and redistribution use before publishing any artifacts.
+sources:
+  - name: wikipedia_en
+    dataset_id: wikimedia/wikipedia
+    config: 20231101.en
+    split: train
+    revision: b04c8d1ceb2f5cd4588862100d08de323dccfbaa
+    expected_licenses: [cc-by-sa-3.0, gfdl]
+    text_field: text
+    title_field: title
+    id_field: id
+    url_field: url
+    max_rows: 5000
+    min_chars: 1000
+    max_chars: 1000000
+  - name: wikipedia_zh
+    dataset_id: wikimedia/wikipedia
+    config: 20231101.zh
+    split: train
+    revision: b04c8d1ceb2f5cd4588862100d08de323dccfbaa
+    expected_licenses: [cc-by-sa-3.0, gfdl]
+    text_field: text
+    title_field: title
+    id_field: id
+    url_field: url
+    max_rows: 5000
+    min_chars: 500
+    max_chars: 1000000

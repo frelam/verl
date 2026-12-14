@@ -1,0 +1,160 @@
+# Qwen3-4B YaRN checkpoint 的 long-context RL recipe。
+# 该阶段用于学习长上下文检索/整合/拒答，不能替代长序列继续预训练或长上下文 SFT。
+#
+# 依据 NVIDIA Nemotron-Cascade 2 §4.6（Long-context RL）+ Nemotron 3 Nano §3.2.1（长上下文数据）：
+#   * 阶段内**只放长上下文数据**（论文：混入其他域会拉低无关 benchmark）；
+#   * 输入最大 256K，必须按训练 tokenizer 计数；训练和 rollout 的 YaRN 配置一致；
+#   * 多文档 QA、表格/日志聚合和少量合成 needle，以确定性 verifier 为主；
+#   * 课程按长度阶段启动，并以独立 probe 的组内 reward 方差作为是否升档的依据。
+#
+# 流程：scripts/12_fetch_long_context_corpus.py -> scripts/20_build_long_context_data.py
+#       -> scripts/21_check_long_context_data.py -> scripts/13_probe_long_context.py
+#       -> scripts/22_plan_long_context_curriculum.py -> scripts/30_train_long_context.sh
+#
+# 默认不依赖 LLM judge。短文本 QA 以规范化匹配作为主要 reward，judge 只作离线抽查。
+
+seed: 20261208
+
+# ---------------------------------------------------------------- 规模
+total_train: 3000           # 数据 prep 会将整批样本驻留内存。先小规模验证，再扩容
+
+# ---------------------------------------------------------------- 长度分桶
+# 实际 Qwen tokenizer 计数。bucket 的 max 为 exclusive。256K 阶段为 512 个生成 token 留出空间。
+length:
+  min_input_tokens: 1024
+  # The 256k stage reserves 512 output tokens, so the prompt ceiling is 261632.
+  max_input_tokens: 261632
+  require_tokenizer: true
+  chars_per_token: 3.6       # 仅供字符/token 合理性诊断，不作长度桶计数
+  buckets:
+    - {name: "1-8k",      min: 1024,   max: 8192,   share: 0.05}
+    - {name: "8-32k",     min: 8192,   max: 32768,  share: 0.20}
+    - {name: "32-64k",    min: 32768,  max: 65536,  share: 0.20}
+    - {name: "64-128k",   min: 65536,  max: 131072, share: 0.20}
+    - {name: "128-200k",  min: 131072, max: 204800, share: 0.18}
+    - {name: "200-256k",  min: 204800, max: 261633, share: 0.17}
+
+# Staged launches with separate checkpoints. Ratios are initial values and require held-out calibration.
+curriculum:
+  min_probe_rollouts: 4
+  min_probe_prompts_per_stratum: 8
+  learnable_pass_rate: {min: 0.10, max: 0.85}
+  max_probe_reward_std: 0.50             # between-prompt difficulty variation
+  min_within_group_reward_std: 0.05      # each prompt needs varying rollout outcomes
+  min_informative_prompt_rate: 0.20
+  max_probe_truncation_rate: 0.10
+  min_unique_rows_per_bucket: 32
+  phases:
+    - {name: "32k",  max_model_tokens: 32768,  max_prompt_tokens: 32256,  target_min_tokens: 8192,   current_share: 0.80, replay_max_tokens: 8192,   replay_share: 0.00, short_max_tokens: 8192, short_share: 0.20, require_probe: false}
+    - {name: "64k",  max_model_tokens: 65536,  max_prompt_tokens: 65024,  target_min_tokens: 32768,  current_share: 0.65, replay_max_tokens: 32768,  replay_share: 0.25, short_max_tokens: 8192, short_share: 0.10, require_probe: true}
+    - {name: "128k", max_model_tokens: 131072, max_prompt_tokens: 130560, target_min_tokens: 65536,  current_share: 0.65, replay_max_tokens: 65536, replay_share: 0.25, short_max_tokens: 8192, short_share: 0.10, require_probe: true}
+    - {name: "200k", max_model_tokens: 204800, max_prompt_tokens: 204288, target_min_tokens: 131072, current_share: 0.65, replay_max_tokens: 131072, replay_share: 0.25, short_max_tokens: 8192, short_share: 0.10, require_probe: true}
+    - {name: "256k", max_model_tokens: 262144, max_prompt_tokens: 261632, target_min_tokens: 204800, current_share: 0.65, replay_max_tokens: 204800, replay_share: 0.25, short_max_tokens: 8192, short_share: 0.10, require_probe: true}
+
+# ---------------------------------------------------------------- 子集
+subsets:
+  # 论文主菜：>= 5 篇文档的综合 QA。需要语料 + 教师模型；缺任一则跳过（其余子集配比自动归一化）。
+  multidoc_qa:
+    enabled: true
+    share: 0.70
+    min_docs: 5
+    max_docs: 8
+    max_context_docs: 128
+    max_evidence_doc_tokens: 2048
+    max_distractor_doc_tokens: 4096
+    hard_distractor_share: 0.50
+    max_answer_tokens: 32
+    answer_types: [short_text, number, id]
+    max_attempts_factor: 12   # 每桶最多尝试 quota * factor 次
+
+  # 长代码仓库理解：AST/正则可程序化出答案。
+  repo_qa:
+    enabled: false
+    share: 0.15
+    max_files: 400           # 单题最多拼多少个文件
+    min_symbol_occurrences: 2
+    answer_types: [path, count]
+    max_attempts_factor: 20
+
+  # 长结构化数据 / 日志聚合：完全自合成，无需外部语料（保证脚本在空环境下也能产出数据）。
+  structured_agg:
+    enabled: true
+    share: 0.20
+    answer_types: [count, number, id, abstain]
+    max_attempts_factor: 8
+
+  # RULER 式 needle-in-a-haystack：论文里已经 94.8 -> 99.0，只做少量正则项。
+  niah:
+    enabled: true
+    share: 0.10
+    needles: [1, 2]
+    require_natural_corpus: true
+    max_attempts_factor: 8
+
+# ---------------------------------------------------------------- 语料
+corpus:
+  docs_dir: null             # 长文档目录（multidoc_qa / niah 的 haystack）
+  code_dir: null             # 代码仓库目录（repo_qa）
+  include_exts: [".py", ".js", ".ts", ".tsx", ".java", ".go", ".c", ".cc", ".cpp", ".h", ".hpp",
+                 ".rs", ".rb", ".php", ".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".toml", ".cfg"]
+  max_file_bytes: 2000000
+  min_file_tokens: 300
+  max_files: 20000           # 语料索引上限，防止把整个盘读进来
+  code_repo_depth: 0         # 默认把 code_dir 当成单仓库；多仓库父目录时设为 1
+
+# ---------------------------------------------------------------- 教师模型（仅 multidoc_qa）
+teacher:
+  base_url_env: LC_TEACHER_BASE_URL     # OpenAI 兼容 /v1
+  model_env: LC_TEACHER_MODEL
+  api_key_env: LC_TEACHER_API_KEY
+  temperature: 0.6
+  max_tokens: 2048
+  timeout: 300
+  max_retries: 3
+  # 门禁 1：不给文档也能答对 -> 考的是参数知识，不是长上下文，丢弃
+  no_context_check: {enabled: true}
+  # 门禁 2：抽掉证据文档仍能答对 -> 该文档不必要，丢弃（每次抽 sample_docs 篇，控制成本）
+  necessity_check: {enabled: true, sample_docs: 2}
+
+# ---------------------------------------------------------------- 去污染
+decontaminate:
+  # 对可能含有公开长上下文 benchmark 的数据源执行路径级排除。
+  drop_path_patterns:
+    - "swe-bench"
+    - "swebench"
+    - "swe_rebench"
+    - "terminal-bench"
+    - "terminal_bench"
+    - "r2e-gym"
+    - "r2e_gym"
+    - "longbench"
+    - "ruler"
+    - "cl-bench"
+
+# ---------------------------------------------------------------- 验证设计
+validation:
+  total: 400               # 同分布在线 val（按素材组留出）
+  probe_total: 400         # 单独用于阶段前 pass-rate probe，不参与训练
+  min_per_subset: 40
+  gates:
+    max_subset_share_l1: 0.05           # train vs val 的子集占比 L1
+    max_bucket_share_l1: 0.08           # train vs val 的长度桶占比 L1
+    max_subset_share_deviation: 0.05    # train 实际子集占比 vs 配方目标占比
+    min_chars_per_token: 1.5
+    max_chars_per_token: 8.0
+
+# ---------------------------------------------------------------- prompt 约定
+# Answer 和 Citation 字段由确定性 reward parser 读取。不要在 reward 中奖励思维长度或上下文复制。
+prompt:
+  system: |
+    You are given a long context followed by a question about it.
+    Use only information supported by the context. Keep the answer concise.
+    If the requested information is absent, answer [INSUFFICIENT_CONTEXT].
+    For questions requiring evidence, cite source DOCUMENT numbers on a line `Citations: [1, 2]`.
+    Your final line MUST be exactly in the form: Answer: <answer>
+    The answer must be short: a number, file path, identifier, command, yes/no, short phrase, or [INSUFFICIENT_CONTEXT].
+    Do not write anything after the final Answer line.
+  answer_prefix: "Answer:"
+  user_suffix: |
+    Now answer the question. For evidence questions, include a `Citations: [1, 2]` line before the final answer.
+    The final line must be exactly `Answer: <answer>`.
