@@ -1,0 +1,23 @@
+# Ray runtime environment（配合 `ray job submit --working-dir .`，从 $UNI_AGENT_ROOT 提交）。
+#
+# 不要在这里放：
+#  - UNI_AGENT_GATEWAY_BIND_ADDRESS：每节点不同，必须在 ray start 之前导出到节点环境；
+#    写进 runtime_env 会让所有 Gateway actor 拿到同一个地址。
+#  - 任何凭证（registry 密码、token）：runtime_env 会被上传到集群。
+working_dir: ./
+excludes:
+  - "/.git/"
+  - "/verl/.git/"
+
+pip:
+  packages:
+    # swe_bench / swe_rebench 的 reward 需要 swebench 的 log parser 与测试报告工具
+    - "swebench==4.1.0"
+
+env_vars:
+  # 让 worker 里的 verl 解析到 uni-agent 自带的 pinned verl
+  PYTHONPATH: "verl"
+  PYTHONNOUSERSITE: "1"
+  TOKENIZERS_PARALLELISM: "false"
+  TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
+  CUDA_DEVICE_MAX_CONNECTIONS: "1"

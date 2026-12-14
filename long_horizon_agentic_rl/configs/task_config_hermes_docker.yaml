@@ -1,0 +1,230 @@
+# 黑盒 harness：NousResearch hermes-agent（OpenAI Chat Completions 协议）+ 自建 Docker sandbox。
+#
+# 本文件是模板：双下划线占位符由 scripts/render_task_config.py 用 env/cluster.env 渲染。
+# 官方 hermes recipe 只有推理脚本、没有训练启动器；训练侧复用同一套 framework 接线
+# （见 scripts/04_train_npu_dense.sh），只有本 task config 不同。
+#
+# 与 claude_code 版的差异：
+#  - sidecar 挂 /opt/hermes，不配 executable_paths（hermes 走 tool_python / runner_script 绝对路径）。
+#  - openyuanrong 专用的 env / add_to_path 在 Docker 下会 TypeError，改用 sandbox_kwargs.run_args 的
+#    --env 显式给 PATH / CONDA_*（只加在 swe_* 条目；Terminal-Bench 镜像不能覆盖 PATH）。
+#    注意 docker 不会展开 $PATH，这里是整体覆盖，所以把常见 conda 路径都列全；
+#    reward 侧不受影响（swe_bench 的 eval 脚本自己 source /opt/miniconda3/bin/activate）。
+#  - hermes 只接受 system + user 两条消息；prompt_template 最多两条。
+#  - run_timeout 必须 > 600（RUNNER_FINALIZATION_GRACE_SECONDS）。
+
+- name: swe_rebench
+  sandbox:
+    provider: docker
+    runtime_timeout: 7200
+    image_map:
+      - from: "swerebench/**"
+        to: "__SWE_REBENCH_IMAGE_PREFIX__/**"
+    image_mounts:
+      - image: "__HERMES_TOOL_IMAGE__"
+        mount_path: /opt/hermes
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+      run_args:
+        - "--env"
+        - "CONDA_DEFAULT_ENV=testbed"
+        - "--env"
+        - "CONDA_PREFIX=/opt/miniconda3/envs/testbed"
+        - "--env"
+        - "PATH=/opt/miniconda3/envs/testbed/bin:/opt/miniconda3/bin:/opt/conda/envs/testbed/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  agent:
+    name: hermes
+    max_iterations: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    terminal_timeout: 600
+    tool_python: /opt/hermes/bin/python
+    runner_script: /opt/hermes/bin/run_hermes.py
+    approval_mode: "off"
+    sampling_params_override:
+      temperature: 0.8
+      top_p: 0.9
+      max_tokens_per_turn: __MAX_TOKENS_PER_TURN__
+  eval_timeout: 900
+  prompt_template: &swe_hermes_prompt
+    - role: system
+      content: |-
+        You are solving one SWE-bench issue inside /testbed.
+        Work only on the repository in /testbed. Do not modify tests, install or
+        change dependencies, or commit/push changes. First inspect the relevant
+        code and reproduce the issue when practical. Implement the smallest
+        correct fix, then run focused verification and report what you changed.
+    - role: user
+      content: |-
+        Issue description:
+
+        {problem_statement}
+
+- name: swe_bench
+  sandbox:
+    provider: docker
+    runtime_timeout: 7200
+    image_map:
+      - from: "swebench/**"
+        to: "__SWE_BENCH_IMAGE_PREFIX__/**"
+    image_mounts:
+      - image: "__HERMES_TOOL_IMAGE__"
+        mount_path: /opt/hermes
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+      run_args:
+        - "--env"
+        - "CONDA_DEFAULT_ENV=testbed"
+        - "--env"
+        - "CONDA_PREFIX=/opt/miniconda3/envs/testbed"
+        - "--env"
+        - "PATH=/opt/miniconda3/envs/testbed/bin:/opt/miniconda3/bin:/opt/conda/envs/testbed/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  agent:
+    name: hermes
+    max_iterations: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    terminal_timeout: 600
+    tool_python: /opt/hermes/bin/python
+    runner_script: /opt/hermes/bin/run_hermes.py
+    approval_mode: "off"
+    sampling_params_override:
+      temperature: 0.8
+      top_p: 0.9
+      max_tokens_per_turn: __MAX_TOKENS_PER_TURN__
+  eval_timeout: 900
+  prompt_template: *swe_hermes_prompt
+
+# Terminal-Bench：image / runtime_timeout / prompt 来自 parquet 行。
+# 不要写 prompt_template，也不要加 PATH 覆盖（会破坏任务镜像自带环境）。
+# sidecar 必须挂：缺 /opt/hermes 时 tool_python 路径不存在 -> 退出码 127 -> status=error -> 静默 0 分。
+- name: terminal_bench
+  sandbox:
+    provider: docker
+    image_mounts:
+      - image: "__HERMES_TOOL_IMAGE__"
+        mount_path: /opt/hermes
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+    # image_map:
+    #   - from: "<公网镜像前缀>/**"
+    #     to: "__REGISTRY__/terminal-bench/**"
+  agent:
+    name: hermes
+    max_iterations: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    terminal_timeout: 600
+    tool_python: /opt/hermes/bin/python
+    runner_script: /opt/hermes/bin/run_hermes.py
+    approval_mode: "off"
+    sampling_params_override:
+      temperature: 0.8
+      top_p: 0.9
+      max_tokens_per_turn: __MAX_TOKENS_PER_TURN__
+
+# R2E-Gym：镜像 namanjain12/<repo>_final:<commit>；不要覆盖 PATH（R2E 镜像自带环境）。
+- name: r2e_gym
+  sandbox:
+    provider: docker
+    runtime_timeout: 7200
+    image_map:
+      - from: "namanjain12/**"
+        to: "__R2E_GYM_IMAGE_PREFIX__/**"
+    image_mounts:
+      - image: "__HERMES_TOOL_IMAGE__"
+        mount_path: /opt/hermes
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+  agent:
+    name: hermes
+    max_iterations: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    terminal_timeout: 600
+    tool_python: /opt/hermes/bin/python
+    runner_script: /opt/hermes/bin/run_hermes.py
+    approval_mode: "off"
+    sampling_params_override:
+      temperature: 0.8
+      top_p: 0.9
+      max_tokens_per_turn: __MAX_TOKENS_PER_TURN__
+  setup_timeout: 600
+  eval_timeout: 900
+  prompt_template: &r2e_hermes_prompt
+    - role: system
+      content: |-
+        You are solving one software engineering issue inside /testbed.
+        Work only on the repository in /testbed. Do not modify tests, install or
+        change dependencies, or commit/push changes. First inspect the relevant
+        code and reproduce the issue when practical. Implement the smallest
+        correct fix, then run focused verification and report what you changed.
+    - role: user
+      content: |-
+        Issue description:
+
+        {problem_statement}
+
+# SWE-Bench Pro（长程硬题）：镜像 jefzda/sweap-images:<tag>，评测可能很久。
+- name: swe_bench_pro
+  sandbox:
+    provider: docker
+    runtime_timeout: 10800
+    image_map:
+      - from: "jefzda/**"
+        to: "__SWE_BENCH_PRO_IMAGE_PREFIX__/**"
+    image_mounts:
+      - image: "__HERMES_TOOL_IMAGE__"
+        mount_path: /opt/hermes
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+  agent:
+    name: hermes
+    max_iterations: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    terminal_timeout: 600
+    tool_python: /opt/hermes/bin/python
+    runner_script: /opt/hermes/bin/run_hermes.py
+    approval_mode: "off"
+    sampling_params_override:
+      temperature: 0.8
+      top_p: 0.9
+      max_tokens_per_turn: __MAX_TOKENS_PER_TURN__
+  eval_timeout: 3600
+  prompt_template: *swe_hermes_prompt
+
+# SWE-Bench Multilingual：镜像命名与 SWE-Bench Verified 相同（swebench/**）。
+- name: swe_bench_multilingual
+  sandbox:
+    provider: docker
+    runtime_timeout: 7200
+    image_map:
+      - from: "swebench/**"
+        to: "__SWE_BENCH_IMAGE_PREFIX__/**"
+    image_mounts:
+      - image: "__HERMES_TOOL_IMAGE__"
+        mount_path: /opt/hermes
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+  agent:
+    name: hermes
+    max_iterations: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    terminal_timeout: 600
+    tool_python: /opt/hermes/bin/python
+    runner_script: /opt/hermes/bin/run_hermes.py
+    approval_mode: "off"
+    sampling_params_override:
+      temperature: 0.8
+      top_p: 0.9
+      max_tokens_per_turn: __MAX_TOKENS_PER_TURN__
+  eval_timeout: 900
+  prompt_template: *swe_hermes_prompt

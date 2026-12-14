@@ -1,0 +1,193 @@
+# 黑盒 harness：Claude Code CLI（Anthropic Messages 协议）+ 自建 Docker sandbox。
+#
+# 本文件是模板：双下划线占位符由 scripts/render_task_config.py 用 env/cluster.env 渲染，
+# 渲染产物写到 $RUNTIME_DIR/configs/，训练/推理脚本只读渲染后的文件。
+#
+# 硬约束（改之前先读 README「已验证约束」）：
+#  1. Docker provider 不支持 reverse tunnel —— 禁止出现 sandbox.sandbox_kwargs.proxy_port，
+#     否则 run_task 直接报错。容器必须能直连 Gateway（UNI_AGENT_GATEWAY_BIND_ADDRESS）。
+#  2. sandbox_kwargs 只接受 DockerSandbox 构造参数：
+#     run_args / pull_policy / pull_timeout / start_timeout / docker_binary / container_name。
+#     写 env / add_to_path / proxy_port 会 TypeError。
+#  3. image_mounts 走 `docker run --mount type=image`，要求 daemon 启用 containerd image store。
+#  4. task config 由执行 ray_task 的节点按路径读取，渲染产物必须落在共享存储。
+#  5. TaskConfig 是 extra="forbid"：swe_* 条目可用 eval_timeout / run_oracle_solution，
+#     terminal_bench 条目只有 run_oracle_solution。
+
+- name: swe_rebench
+  sandbox:
+    provider: docker
+    runtime_timeout: 7200
+    image_map:
+      - from: "swerebench/**"
+        to: "__SWE_REBENCH_IMAGE_PREFIX__/**"
+    image_mounts:
+      - image: "__CLAUDE_TOOL_IMAGE__"
+        mount_path: /opt/claude-code
+    executable_paths:
+      claude: /opt/claude-code/bin/claude
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+  agent:
+    name: claude_code
+    max_turns: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    extra_env:
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+  eval_timeout: 900
+  prompt_template: &swe_claude_prompt
+    - role: user
+      content: |-
+        Read the following task description and resolve the issue in the current directory.
+
+        Task description:
+        {problem_statement}
+
+        Inspect the relevant code, make the minimal correct changes, and verify the result with appropriate tests or checks. Do not modify tests or commit changes. When finished, briefly summarize what changed and how it was verified.
+
+- name: swe_bench
+  sandbox:
+    provider: docker
+    runtime_timeout: 7200
+    image_map:
+      - from: "swebench/**"
+        to: "__SWE_BENCH_IMAGE_PREFIX__/**"
+    image_mounts:
+      - image: "__CLAUDE_TOOL_IMAGE__"
+        mount_path: /opt/claude-code
+    executable_paths:
+      claude: /opt/claude-code/bin/claude
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+  agent:
+    name: claude_code
+    max_turns: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    extra_env:
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+  eval_timeout: 900
+  prompt_template: *swe_claude_prompt
+
+# Terminal-Bench：image / runtime_timeout / prompt 全部来自 parquet 行，这里只补 provider、sidecar 与 agent。
+# 不要写 prompt_template（否则会覆盖数据集自带的 system+user 提示）。
+# sidecar 必须挂：TB 任务镜像里没有 claude，缺挂载会退化成 npm/curl 安装失败 -> 静默 0 分。
+# image_map 的 to 不带 tag 时 docker 按 :latest 解析，私有镜像必须与源镜像同名同 tag 约定。
+- name: terminal_bench
+  sandbox:
+    provider: docker
+    image_mounts:
+      - image: "__CLAUDE_TOOL_IMAGE__"
+        mount_path: /opt/claude-code
+    executable_paths:
+      claude: /opt/claude-code/bin/claude
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+    # image_map:
+    #   - from: "<公网镜像前缀>/**"
+    #     to: "__REGISTRY__/terminal-bench/**"
+  agent:
+    name: claude_code
+    max_turns: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    extra_env:
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+
+# R2E-Gym：镜像 namanjain12/<repo>_final:<commit>；task 会把 held-out 测试从镜像里暂存再删除。
+# 不要覆盖 PATH（R2E 镜像自带环境，reward 侧用镜像里的 run_tests.sh）。
+- name: r2e_gym
+  sandbox:
+    provider: docker
+    runtime_timeout: 7200
+    image_map:
+      - from: "namanjain12/**"
+        to: "__R2E_GYM_IMAGE_PREFIX__/**"
+    image_mounts:
+      - image: "__CLAUDE_TOOL_IMAGE__"
+        mount_path: /opt/claude-code
+    executable_paths:
+      claude: /opt/claude-code/bin/claude
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+  agent:
+    name: claude_code
+    max_turns: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    extra_env:
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+  setup_timeout: 600
+  eval_timeout: 900
+  prompt_template: &r2e_claude_prompt
+    - role: user
+      content: |-
+        Read the following task description and resolve the issue in the current directory.
+
+        Task description:
+        {problem_statement}
+
+        Inspect the relevant code, make the minimal correct changes, and verify the result with appropriate tests or checks. Do not modify tests or commit changes. When finished, briefly summarize what changed and how it was verified.
+
+# SWE-Bench Pro（长程硬题）：镜像 jefzda/sweap-images:<tag>，评测可能很久。
+- name: swe_bench_pro
+  sandbox:
+    provider: docker
+    runtime_timeout: 10800
+    image_map:
+      - from: "jefzda/**"
+        to: "__SWE_BENCH_PRO_IMAGE_PREFIX__/**"
+    image_mounts:
+      - image: "__CLAUDE_TOOL_IMAGE__"
+        mount_path: /opt/claude-code
+    executable_paths:
+      claude: /opt/claude-code/bin/claude
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+  agent:
+    name: claude_code
+    max_turns: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    extra_env:
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+  eval_timeout: 3600
+  prompt_template: *swe_claude_prompt
+
+# SWE-Bench Multilingual：镜像命名与 SWE-Bench Verified 相同（swebench/**）。
+- name: swe_bench_multilingual
+  sandbox:
+    provider: docker
+    runtime_timeout: 7200
+    image_map:
+      - from: "swebench/**"
+        to: "__SWE_BENCH_IMAGE_PREFIX__/**"
+    image_mounts:
+      - image: "__CLAUDE_TOOL_IMAGE__"
+        mount_path: /opt/claude-code
+    executable_paths:
+      claude: /opt/claude-code/bin/claude
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+  agent:
+    name: claude_code
+    max_turns: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    extra_env:
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+  eval_timeout: 900
+  prompt_template: *swe_claude_prompt

@@ -1,0 +1,167 @@
+# 数据配方：长程 agentic RL（50-100 轮，代码 + terminal）。
+#
+# 只收录 uni-agent **原生支持**的数据集（自带 task + verifier），避免自己写 reward：
+#   r2e_gym / swe_rebench / swe_bench / swe_bench_pro / swe_bench_multilingual / terminal_bench
+#
+# 流程：scripts/10_fetch_datasets.py（下载到 raw/，写 raw_manifest.json）
+#       -> scripts/01_prepare_data.py（构建/过滤/去污染/配比/切分，写 parquet + 报告）
+#
+# 镜像体积提醒：每题一个数 GB 的镜像。images.txt 会列出实际用到的镜像，先按需预拉。
+
+seed: 20261208
+
+# 原始数据缓存（相对 DATA_DIR）。fetch 与 build 共用同一 HF_HOME，构建时可离线复现。
+raw:
+  dir: raw
+  hf_home: raw/hf_home          # huggingface_hub / datasets 缓存
+  harbor_dir: raw/harbor        # Terminal-Bench 任务树导出目录
+  scripts_dir: raw/scripts      # SWE-bench Pro run_scripts 等附属仓库
+
+datasets:
+  # ---------------------------------------------------------------- 训练：代码
+  r2e_gym:
+    enabled: true
+    kind: hf
+    builder: r2e_gym
+    repo_id: dyyyyyyyy/r2e-gym-subset-filtered
+    split: train
+    revision: null              # 建议跑一次 fetch 后把 raw_manifest.json 里的 sha 填进来固定版本
+    task: r2e_gym
+    role: train
+    license: null               # [UNVERIFIED] 上游卡片未标注；R2E-Gym 论文 CC-BY-4.0
+    max_instances: null
+    repeat: 1
+    max_share: 0.55
+    note: "与 SWE-Bench repo 不重叠；DeepSWE 用它 + 100 轮上限做 RL"
+
+  swe_rebench:
+    enabled: true
+    kind: hf
+    builder: swe_rebench
+    repo_id: nebius/SWE-rebench
+    split: filtered
+    revision: null
+    task: swe_rebench
+    role: train
+    license: cc-by-4.0
+    max_instances: null
+    repeat: 1
+    max_share: 0.45
+    note: "真实 PR + 人工 issue；镜像 swerebench/sweb.eval.x86_64.<id>"
+
+  # V2 schema 与 V1 不同（image_name 字段、install 从字符串变列表、多了 meta.llm_metadata），
+  # uni-agent 的 swe_rebench task 未验证能吃；先跑 fetch 看 schema，再决定是否写自定义 builder。
+  swe_rebench_v2:
+    enabled: false
+    kind: hf
+    builder: swe_rebench_v2
+    repo_id: nebius/SWE-rebench-V2
+    split: train
+    revision: null
+    task: swe_rebench
+    role: train
+    license: cc-by-4.0
+    max_instances: null
+    repeat: 1
+    max_share: null
+    note: "32K 题 / 20 语言；未适配，01 脚本会直接报错并给出检查方法"
+
+  # ---------------------------------------------------------------- 训练 + 同分布验证：terminal
+  terminal_bench:
+    enabled: true
+    kind: harbor
+    version: "2.1"              # 2.0 是同一批 89 题的旧版，不要同时启用
+    harbor_ref: "terminal-bench/terminal-bench-2-1@sha256:7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a"
+    github:                     # harbor CLI / Harbor Hub 不可用时的回退
+      repo: "https://github.com/harbor-framework/terminal-bench-2-1"
+      commit: "7131e4375048a0e408a8fb404b5f499d726b695b"
+      tasks_subdir: tasks
+    task: terminal_bench
+    role: both
+    license: apache-2.0
+    max_instances: null
+    train_size: 70              # 固定种子切 70 题进训练，其余进同分布验证
+    repeat: 6                   # 复制以把 terminal 占比抬到 ~15%
+    max_share: 0.20
+
+  # ---------------------------------------------------------------- 外部基准（分布不同，单独报告）
+  swe_bench_verified:
+    enabled: true
+    kind: hf
+    builder: swe_bench
+    repo_id: princeton-nlp/SWE-bench_Verified
+    split: test
+    revision: null
+    task: swe_bench
+    role: eval                  # 只做离线评测 + 训练去污染，不进在线 val
+    license: mit
+    max_instances: null
+    sample: null                # 离线评测用全量 500
+
+  swe_bench_pro:
+    enabled: false              # 长程硬题（平均 107 行 / 4.1 文件）；需要额外 run_scripts
+    kind: hf
+    builder: swe_bench_pro
+    repo_id: ScaleAI/SWE-bench_Pro
+    config: v1
+    split: test
+    revision: null
+    task: swe_bench_pro
+    role: eval
+    license: apache-2.0
+    max_instances: null
+    sample: null
+    scripts:
+      # uni-agent 固定的 run_scripts commit（preprocess.py 里的 RUN_SCRIPTS_COMMIT）
+      archive: "https://github.com/scaleapi/SWE-bench_Pro-os/archive/a19d238c0eff0d8585da673760cf46d8c20d3520.tar.gz"
+      subdir: run_scripts
+
+  swe_bench_multilingual:
+    enabled: false              # 多语言 OOD 评测
+    kind: hf
+    builder: swe_bench_multilingual
+    repo_id: SWE-bench/SWE-bench_Multilingual
+    split: test
+    revision: null
+    task: swe_bench_multilingual
+    role: eval
+    license: null               # [UNVERIFIED]
+    max_instances: null
+    sample: null
+
+filters:
+  # Docker provider 下 allow_internet=false 的任务会被追加 --network none，
+  # 黑盒 harness 无法访问 Gateway —— 必须在数据侧剔除（配置无法覆盖）。
+  drop_terminal_bench_without_internet: true
+  # 可选：剔除 agent_timeout 小于该值（秒）的 Terminal-Bench 题；null = 不按时间过滤
+  min_terminal_bench_agent_timeout: null
+  # Terminal-Bench 逐行注入 agent.run_timeout 时留的余量（秒）
+  terminal_bench_run_timeout_margin: 60
+  # 同源内按 (task, instance_id) 去重
+  dedup: true
+  decontaminate:
+    enabled: true
+    # 只针对**外部基准**（role=eval）：训练行与外部基准的 instance_id / (repo, base_commit) 冲突则剔除
+    drop_matching_instances: true
+    # 训练行所在 repo 出现在外部基准里则剔除（比 instance 级更严）
+    drop_repos_in_eval: true
+  # 可选：按 gold patch 改动行数过滤过简单的题（长程训练建议 >= 5~10）；null = 不过滤
+  min_changed_lines: null
+
+# ---------------------------------------------------------------- 验证设计
+# 在线验证必须与训练**同分布**：从每个训练来源里按 repo 分层、组内按难度等距抽样留出，
+# 数量按训练配比分配。外部基准（SWE-Bench Verified 等）分布不同，只做离线评测与去污染，
+# 不混进在线 val（否则验证指标会被分布偏移污染）。
+validation:
+  in_distribution:
+    enabled: true
+    total: 200                 # 在线 val 总题数（按训练配比分配到各来源）
+    min_per_source: 20         # 每个来源至少留这么多（避免小来源在 val 里消失）
+    # 门禁（scripts/11_check_validation.py 会校验，超标即非 0 退出）
+    max_source_share_deviation: 0.05   # train vs val 的来源占比最大允许偏差
+    min_repo_coverage: 0.90            # val 中至少 90% 的题所在 repo 在 train 里出现过
+    max_difficulty_l1: 0.25            # 改动行数分桶分布的 L1 距离上限
+
+report:
+  # 报告里给出改动行数分布，方便决定 min_changed_lines
+  changed_lines_histogram: true
