@@ -73,7 +73,8 @@ if [[ "${TRAINER_MODE}" == "separate_async" ]]; then
     : "${ROLLOUT_NGPUS_PER_NODE:?fully async 需要 ROLLOUT_NGPUS_PER_NODE（rollout 池每节点卡数）}"
 fi
 # fully async：每多少个 train step 做一次权重同步；越大越省带宽、策略越 off-policy
-PARAMETER_SYNC_STEP="${PARAMETER_SYNC_STEP:-4}"
+# 默认 2：verl 断言 train_batch_size == PARAMETER_SYNC_STEP * PPO_MINI_BATCH_SIZE（32/16/2 成立，4 会挂）
+PARAMETER_SYNC_STEP="${PARAMETER_SYNC_STEP:-2}"
 # 单 session 硬超时（秒）。不设的话，卡死的 session 会一直占着并发槽位拖住整个 batch
 SESSION_TIMEOUT_SECONDS="${SESSION_TIMEOUT_SECONDS:-}"
 train_tp="${TP:-2}"
@@ -89,7 +90,8 @@ train_batch_size="${TRAIN_PROMPT_BSZ:-32}"
 ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE:-16}"
 rollout_n="${N_RESP_PER_PROMPT:-8}"
 num_warmup_batches="${NUM_WARMUP_BATCHES:-1}"
-CONCURRENCY="${CONCURRENCY:-256}"
+# 并发上限：32 卡实测 256 会引发 KV 缓存排队 + 沙箱容器过载，64 左右才稳（见 README 并发一节）
+CONCURRENCY="${CONCURRENCY:-64}"
 GATEWAY_COUNT="${GATEWAY_COUNT:-8}"
 NUM_AGENT_WORKERS="${NUM_AGENT_WORKERS:-32}"
 rollout_max_seqs="${ROLLOUT_MAX_NUM_SEQS:-16}"
@@ -122,6 +124,20 @@ if [ "${SMOKE}" = "1" ]; then
     mkdir -p "${OUTPUT_DIR}" "${AGENT_LOG_DIR}"
 fi
 export MAX_TURNS AGENT_RUN_TIMEOUT
+
+# ---------------------------------------------------------------- separate_async 硬约束
+# verl 的 PPOTrainerSeparateAsync.__init__ 断言
+#   train_batch_size == parameter_sync_step * ppo_mini_batch_size
+# （verl/trainer/ppo/v1/trainer_separate_async.py）。不满足会在建 trainer 时 AssertionError，
+# 这里提前 fail-fast，且必须放在 SMOKE 覆盖批大小之后。
+if [[ "${TRAINER_MODE}" == "separate_async" ]]; then
+    if (( train_batch_size != PARAMETER_SYNC_STEP * ppo_mini_batch_size )); then
+        echo "ERROR: separate_async 要求 train_batch_size == PARAMETER_SYNC_STEP * PPO_MINI_BATCH_SIZE" >&2
+        echo "       当前 ${train_batch_size} != ${PARAMETER_SYNC_STEP} * ${ppo_mini_batch_size}" >&2
+        echo "       调 PARAMETER_SYNC_STEP 或 PPO_MINI_BATCH_SIZE（32 卡常用 PARAMETER_SYNC_STEP=2）" >&2
+        exit 2
+    fi
+fi
 
 # ---------------------------------------------------------------- task config（共享存储绝对路径）
 case "${AGENT}" in
@@ -423,11 +439,17 @@ echo "              val=${val_files_arg}"
 
 if [[ "${AUTO_START_RAY:-0}" == "1" ]]; then
     if ! ray status >/dev/null 2>&1; then
-        echo "[launch] 未检测到 Ray 集群，按 ${TOTAL_NPUS} 张卡启动 head..."
+        # head 只声明**本节点**的卡数：worker 节点自己 ray start 时会再上报一份，
+        # 若这里写 TOTAL_NPUS，多节点下 Ray 资源会虚高，池子可能被排到同一节点或超卖。
+        echo "[launch] 未检测到 Ray 集群，按本节点 ${NGPUS_PER_NODE} 张卡启动 head..."
         if [[ "${RAY_RESOURCE_KEY:-NPU}" == "NPU" ]]; then
-            ray start --head --resources="{\"NPU\": ${TOTAL_NPUS}}" --disable-usage-stats
+            ray start --head --resources="{\"NPU\": ${NGPUS_PER_NODE}}" --disable-usage-stats
         else
-            ray start --head --num-gpus="${TOTAL_NPUS}" --disable-usage-stats
+            ray start --head --num-gpus="${NGPUS_PER_NODE}" --disable-usage-stats
+        fi
+        if (( NNODES > 1 )); then
+            echo "[launch] 还需在另外 $((NNODES - 1)) 台节点上手动执行（AUTO_START_RAY 不会自动组网）："
+            echo "         ray start --address=<head_ip>:6379 --resources='{\"NPU\": ${NGPUS_PER_NODE}}'"
         fi
     else
         echo "[launch] Ray 集群已在运行（确认资源 >= ${TOTAL_NPUS}）"
@@ -450,6 +472,16 @@ if [[ "${RAY_INIT_ENV_VARS:-1}" == "1" ]]; then
         "+ray_kwargs.ray_init.runtime_env.env_vars.SANDBOX_STARTUP_TIMEOUT=\"${SANDBOX_STARTUP_TIMEOUT:-900}\""
         "+ray_kwargs.ray_init.runtime_env.env_vars.SANDBOX_STOP_TIMEOUT=\"${SANDBOX_STOP_TIMEOUT:-120}\""
     )
+    # 与 04 脚本保持一致：把「所有节点取值相同」的 NPU/HCCL 开关也注入 actor，
+    # 否则某个 worker 节点漏 source env/npu_env.sh 时会静默用默认 HCCL 超时。
+    for key in VLLM_USE_V1 TASK_QUEUE_ENABLE CPU_AFFINITY_CONF OMP_PROC_BIND \
+        VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE HCCL_EXEC_TIMEOUT HCCL_CONNECT_TIMEOUT \
+        HCCL_ASYNC_ERROR_HANDLING; do
+        value="${!key:-}"
+        if [[ -n "${value}" ]]; then
+            RAY_INIT_ENV_ARGS+=("+ray_kwargs.ray_init.runtime_env.env_vars.${key}=\"${value}\"")
+        fi
+    done
     # 多节点 NPU：官方 dsh recipe 关闭 P2P/SHM
     if [[ "${NPU_MULTI_NODE_TUNING:-1}" == "1" ]]; then
         RAY_INIT_ENV_ARGS+=(

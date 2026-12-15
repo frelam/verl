@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
-import json
 import os
 import sys
 from collections import Counter
@@ -72,14 +71,38 @@ def _read_rows(files: list[Path]) -> list[dict[str, Any]]:
     return rows
 
 
-def _keys(rows: list[dict[str, Any]], prep) -> set[tuple[str, str]]:
-    return {(str(prep._task_of(row)["name"]), prep._instance_id(prep._task_of(row))) for row in rows}
+def _keys(rows: list[dict[str, Any]], prep) -> set[str]:
+    """instance 键只取 instance_id：带上任务名会让 train∩eval 恒为 0（swe_rebench vs swe_bench）。"""
+    return {prep._instance_id(prep._task_of(row)) for row in rows}
+
+
+def _task_config_names(infra_root: Path) -> set[str]:
+    """独立解析 task config（不复用 01 的结论）：rollout 时找不到 task 条目会静默 0 分。"""
+    import yaml
+
+    names: set[str] = set()
+    for path in sorted((infra_root / "configs").glob("task_config_*.yaml")):
+        for entry in yaml.safe_load(path.read_text(encoding="utf-8")) or []:
+            if isinstance(entry, dict) and entry.get("name"):
+                names.add(str(entry["name"]))
+    return names
+
+
+def _recipe_gates(recipe_path: Path) -> dict[str, Any]:
+    """门禁阈值以 recipe 为准；01 的 data_report.json 只用于交叉核对，不作为真值来源。"""
+    import yaml
+
+    if not recipe_path.is_file():
+        return {}
+    recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8")) or {}
+    return (recipe.get("validation") or {}).get("in_distribution") or {}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR", ""))
     parser.add_argument("--infra-root", default=str(Path(__file__).resolve().parents[1]))
+    parser.add_argument("--recipe", default="", help="data_recipe.yaml 路径（默认取 infra-root/configs/data_recipe.yaml）")
     parser.add_argument("--report-only", action="store_true", help="只打印结论，不因门禁失败而退出非 0")
     args = parser.parse_args()
 
@@ -122,14 +145,24 @@ def main() -> int:
             break
 
     # ---------------------------------------------------------------- 分布门禁
-    gates = {}
-    report_path = data_dir / "data_report.json"
-    if report_path.is_file():
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        gates = report.get("validation_gates") or {}
+    recipe_path = (
+        Path(args.recipe).expanduser() if args.recipe else Path(args.infra_root) / "configs" / "data_recipe.yaml"
+    )
+    gates = _recipe_gates(recipe_path)
+    if not gates:
+        fail(f"无法从 {recipe_path} 读到 validation.in_distribution（门禁阈值不能由 01 的报告代劳）")
     max_source_dev = float(gates.get("max_source_share_deviation", 0.05))
     min_repo_cov = float(gates.get("min_repo_coverage", 0.9))
     max_diff_l1 = float(gates.get("max_difficulty_l1", 0.25))
+    total_val = int(gates.get("total", 200))
+
+    # ---------------------------------------------------------------- task 条目存在性
+    config_names = _task_config_names(Path(args.infra_root))
+    if not config_names:
+        fail(f"{args.infra_root}/configs 下没有解析到任何 task_config_*.yaml 条目")
+    unknown_tasks = sorted({str(prep._task_of(row)["name"]) for row in train_rows + val_rows} - config_names)
+    if unknown_tasks:
+        fail(f"train/val 里的 task 在 task_config_*.yaml 中没有条目（rollout 会静默 0 分）: {unknown_tasks}")
 
     train_dist = prep._distribution(train_rows)
     val_dist = prep._distribution(val_rows)
@@ -138,11 +171,13 @@ def main() -> int:
 
     train_repos = {prep._repo(prep._task_of(row)) for row in train_rows} - {None}
     val_repo_rows = [row for row in val_rows if prep._repo(prep._task_of(row))]
-    repo_cov = (
-        sum(1 for row in val_repo_rows if prep._repo(prep._task_of(row)) in train_repos) / len(val_repo_rows)
-        if val_repo_rows
-        else 1.0
-    )
+    if val_repo_rows:
+        repo_cov = sum(1 for row in val_repo_rows if prep._repo(prep._task_of(row)) in train_repos) / len(
+            val_repo_rows
+        )
+    else:
+        repo_cov = 0.0
+        warn("val 里没有任何带 repo 的题（只有 Terminal-Bench？），repo 覆盖率门禁无意义，本次按 0 处理")
 
     if source_l1 > max_source_dev:
         fail(f"来源占比偏差 L1={source_l1} > 门禁 {max_source_dev}（val 与 train 不同分布）")
@@ -150,6 +185,8 @@ def main() -> int:
         fail(f"val repo 覆盖率 {repo_cov:.2%} < 门禁 {min_repo_cov:.2%}（val 不是同分布留出）")
     if diff_l1 > max_diff_l1:
         fail(f"难度分桶分布 L1={diff_l1} > 门禁 {max_diff_l1}")
+    if len(val_rows) < 0.5 * total_val or len(val_rows) > 1.5 * total_val:
+        warn(f"val 题数 {len(val_rows)} 与 recipe 的 total={total_val} 偏差超过 50%（role=both 的来源会额外贡献 val）")
 
     # ---------------------------------------------------------------- 汇总表
     def share_table(rows: list[dict[str, Any]]) -> Counter[str]:

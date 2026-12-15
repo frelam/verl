@@ -95,7 +95,46 @@ def _task_of(row: dict[str, Any]) -> dict[str, Any]:
 
 def _instance_id(task: dict[str, Any]) -> str:
     metadata = task.get("metadata") or {}
-    return str(metadata.get("instance_id") or metadata.get("task_id") or "unknown")
+    instance_id = metadata.get("instance_id") or metadata.get("task_id")
+    if not instance_id:
+        # 去重与去污染都以它为键；回退成常量会把整个来源塌成一行且不报错
+        raise DataError("task.metadata 缺少 instance_id / task_id")
+    return str(instance_id)
+
+
+def _task_config_names(infra_root: Path) -> set[str]:
+    """configs/task_config_*.yaml 里声明的条目名（占位符只出现在 image / 数值字段，不影响 name）。"""
+    import yaml
+
+    names: set[str] = set()
+    config_dir = infra_root / "configs"
+    for path in sorted(config_dir.glob("task_config_*.yaml")):
+        entries = yaml.safe_load(path.read_text(encoding="utf-8")) or []
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("name"):
+                names.add(str(entry["name"]))
+    if not names:
+        raise DataError(f"{config_dir} 下没有解析到任何 task_config_*.yaml 条目")
+    return names
+
+
+def _even_subsample(rows: list[dict[str, Any]], keep: int) -> list[dict[str, Any]]:
+    """等距取 keep 行（保持输入顺序，完全确定性，无随机数）。"""
+    if keep >= len(rows):
+        return list(rows)
+    chosen: list[int] = []
+    used: set[int] = set()
+    for i in range(keep):
+        idx = min(len(rows) - 1, int((i + 0.5) * len(rows) / keep))
+        while idx in used and idx + 1 < len(rows):
+            idx += 1
+        while idx in used and idx - 1 >= 0:
+            idx -= 1
+        if idx in used:
+            continue
+        used.add(idx)
+        chosen.append(idx)
+    return [rows[i] for i in sorted(chosen)]
 
 
 def _repo(task: dict[str, Any]) -> str | None:
@@ -182,6 +221,14 @@ def _terminal_bench_allows_internet(task: dict[str, Any]) -> bool:
     return bool(environment.get("allow_internet", True))
 
 
+def _global_run_timeout() -> float:
+    """Terminal-Bench 逐行注入的上限；必须与渲染进 task config 的 AGENT_RUN_TIMEOUT 同源。"""
+    raw = os.environ.get("AGENT_RUN_TIMEOUT", "").strip()
+    if not raw:
+        raise DataError("未导出 AGENT_RUN_TIMEOUT（先 `set -a; . env/cluster.env; set +a`；它同时被渲染进 task config）")
+    return float(raw)
+
+
 def _prepare_terminal_bench_rows(
     rows: list[dict[str, Any]],
     *,
@@ -241,7 +288,10 @@ def _prepare_terminal_bench_rows(
             )
             continue
 
-        task["agent"] = {"run_timeout": round(run_timeout)}
+        # deep-merge 语义：只覆盖 run_timeout，保留行内自带的其它 agent 字段
+        agent = dict(task.get("agent") or {})
+        agent["run_timeout"] = round(run_timeout)
+        task["agent"] = agent
         agent_timeouts.append(agent_timeout)
         kept.append(row)
 
@@ -450,6 +500,13 @@ def main() -> int:
     if not enabled:
         raise DataError("recipe 里没有任何 enabled 的数据集")
     allowed_names = {str(cfg["task"]) for cfg in enabled.values()}
+    task_config_names = _task_config_names(Path(__file__).resolve().parents[1])
+    missing_entries = sorted(allowed_names - task_config_names)
+    if missing_entries:
+        raise DataError(
+            f"recipe 启用的 task 在 configs/task_config_*.yaml 里没有条目"
+            f"（rollout 时找不到 task -> 静默 0 分）: {missing_entries}"
+        )
 
     report: dict[str, Any] = {"seed": seed, "datasets": {}, "dropped": {}, "counts": {}, "files": {}}
     failures: dict[str, str] = {}
@@ -499,7 +556,7 @@ def main() -> int:
                 rows,
                 allowed_names=allowed_names,
                 drop_no_internet=bool(filters.get("drop_terminal_bench_without_internet", True)),
-                global_run_timeout=float(os.environ.get("AGENT_RUN_TIMEOUT", "5400")),
+                global_run_timeout=_global_run_timeout(),
                 margin=float(filters.get("terminal_bench_run_timeout_margin", 60)),
                 min_agent_timeout=filters.get("min_terminal_bench_agent_timeout"),
             )
@@ -508,7 +565,11 @@ def main() -> int:
             tb_agent_timeouts.extend(timeouts)
             train_size = int(cfg.get("train_size", 70))
             if len(kept) <= train_size:
-                raise DataError(f"{name}: 可用题数 {len(kept)} <= train_size {train_size}，无法同时留出验证集")
+                raise DataError(
+                    f"{name}: 可用题数 {len(kept)} <= train_size {train_size}，无法同时留出验证集"
+                    f"（剔除 no_internet {len(dropped_net)} 题、短超时 {len(dropped_short)} 题）；"
+                    "调小 train_size 或放宽 filters"
+                )
             indices = list(range(len(kept)))
             rng.shuffle(indices)
             train_pool[name] = [kept[i] for i in indices[:train_size]]
@@ -531,13 +592,15 @@ def main() -> int:
     # ------------------------------------------------------------ 去污染：训练 vs 外部基准
     decontam = filters.get("decontaminate") or {}
     if decontam.get("enabled", True) and eval_pool:
-        eval_ids: set[tuple[str, str]] = set()
+        # instance 键**不能**带 task 名：训练来源名（swe_rebench / r2e_gym）与外部基准名（swe_bench）
+        # 天然不同，带上名字会让 instance 级去污染永远不触发。
+        eval_ids: set[str] = set()
         eval_pairs: set[tuple[str, str]] = set()
         eval_repos: set[str] = set()
         for rows in eval_pool.values():
             for row in rows:
                 task = _task_of(row)
-                eval_ids.add((str(task["name"]), _instance_id(task)))
+                eval_ids.add(_instance_id(task))
                 repo, commit = _repo(task), _base_commit(task)
                 if repo and commit:
                     eval_pairs.add((repo, commit))
@@ -549,7 +612,7 @@ def main() -> int:
             dropped_rows: list[dict[str, str]] = []
             for row in rows:
                 task = _task_of(row)
-                key = (str(task["name"]), _instance_id(task))
+                key = _instance_id(task)
                 repo, commit = _repo(task), _base_commit(task)
                 reason = None
                 if decontam.get("drop_matching_instances", True) and (
@@ -563,7 +626,14 @@ def main() -> int:
                     continue
                 kept.append(row)
             if dropped_rows:
-                print(f"[data] {name}: 去污染剔除 {len(dropped_rows)} 行（vs 外部基准）")
+                ratio = len(dropped_rows) / max(1, len(rows))
+                print(f"[data] {name}: 去污染剔除 {len(dropped_rows)} 行（占该来源 {ratio:.1%}）")
+                # repo 级剔除（drop_repos_in_eval）按 repo 名整片删，可能把某个来源删掉大半；不静默
+                if ratio > 0.5:
+                    raise DataError(
+                        f"{name}: 去污染剔除了 {ratio:.1%} 的行（多为 repo 级冲突）。"
+                        "确认 drop_repos_in_eval / eval 集合是否过宽，或显式改 recipe 后重跑"
+                    )
             report["dropped"][f"{name}_decontam"] = dropped_rows
             train_pool[name] = kept
 
@@ -586,13 +656,51 @@ def main() -> int:
             report["dropped"][f"{name}_too_simple"] = dropped_rows
             train_pool[name] = kept
 
+    # ------------------------------------------------------------ 训练配比（max_share 截断，先于留出）
+    # 截断必须在留出**之前**：留出集要从最终训练池里抽，否则截断可能删掉 val 依赖的 repo，
+    # 让 11 脚本的「同分布」门禁自己失败。截断按难度排序后等距取点，完全确定性（无随机数）。
+    def _projected(name: str) -> int:
+        return len(train_pool[name]) * int(enabled[name].get("repeat", 1))
+
+    for _ in range(20):
+        total = sum(_projected(name) for name in train_pool)
+        if total == 0:
+            break
+        changed = False
+        for name, rows in list(train_pool.items()):
+            max_share = enabled[name].get("max_share")
+            if max_share is None:
+                continue
+            repeat = int(enabled[name].get("repeat", 1))
+            allowed = int(float(max_share) * total) // repeat
+            if len(rows) > allowed:
+                if allowed < 2:
+                    raise DataError(
+                        f"{name}: max_share={max_share} 只允许 {allowed} 行，无法再留出同分布验证集"
+                        "（调大 max_share / repeat，或调小其它来源）"
+                    )
+                ordered = sorted(rows, key=lambda row: _order_key(_task_of(row)))
+                train_pool[name] = _even_subsample(ordered, allowed)
+                report["datasets"][name]["truncated_to"] = allowed
+                changed = True
+        if not changed:
+            break
+    else:
+        raise DataError("max_share 截断 20 轮仍未收敛（各来源 max_share 与配比冲突），请调整 recipe")
+
     # ------------------------------------------------------------ 同分布验证：分层留出
     if validation_cfg.get("enabled", True):
         total_val = int(validation_cfg.get("total", 200))
         min_per_source = int(validation_cfg.get("min_per_source", 0))
         weights = {name: len(rows) * int(enabled[name].get("repeat", 1)) for name, rows in train_pool.items()}
         weight_sum = sum(weights.values()) or 1
+        presplit = {name for name, cfg in enabled.items() if cfg.get("role") == "both"}
         for name, rows in list(train_pool.items()):
+            if name in presplit:
+                # role=both 的来源已按固定种子切好 train / val（见上），不再二次留出
+                report["datasets"][name]["indist_val"] = len(val_pool.get(name, []))
+                print(f"[data] {name}: 使用已切分的同分布 val {len(val_pool.get(name, []))} 题（role=both）")
+                continue
             if len(rows) < 2:
                 print(f"[data] {name}: 只有 {len(rows)} 行，无法留出同分布验证集")
                 continue
@@ -606,7 +714,7 @@ def main() -> int:
             report["datasets"][name]["indist_val"] = len(val_rows)
             print(f"[data] {name}: 同分布留出 {len(val_rows)} 题（分层：repo + 难度等距）")
 
-    # ------------------------------------------------------------ 训练配比（repeat + max_share）
+    # ------------------------------------------------------------ 训练配比（repeat 展开）
     expanded: dict[str, list[dict[str, Any]]] = {}
     for name, rows in train_pool.items():
         repeat = int(enabled[name].get("repeat", 1))
@@ -614,24 +722,14 @@ def main() -> int:
         report["datasets"][name]["train_unique"] = len(rows)
         report["datasets"][name]["repeat"] = repeat
 
-    for _ in range(5):
-        total = sum(len(rows) for rows in expanded.values())
-        if total == 0:
-            break
-        changed = False
-        for name, rows in expanded.items():
-            max_share = enabled[name].get("max_share")
-            if max_share is None:
-                continue
-            allowed = int(float(max_share) * total)
-            if len(rows) > allowed:
-                indices = list(range(len(rows)))
-                rng.shuffle(indices)
-                expanded[name] = [rows[i] for i in sorted(indices[:allowed])]
-                report["datasets"][name]["truncated_to"] = allowed
-                changed = True
-        if not changed:
-            break
+    # 留出会让各来源占比略微偏离 max_share，这里只做告警（硬门禁在 11 脚本里）
+    final_total = sum(len(rows) for rows in expanded.values()) or 1
+    for name, rows in expanded.items():
+        max_share = enabled[name].get("max_share")
+        share = len(rows) / final_total
+        if max_share is not None and share > float(max_share) + 0.02:
+            print(f"[data] WARN: {name} 最终占比 {share:.2%} 超过 max_share={max_share}（留出后漂移）")
+        report["datasets"][name]["final_share"] = round(share, 4)
 
     # ------------------------------------------------------------ 写盘
     train_files: list[Path] = []

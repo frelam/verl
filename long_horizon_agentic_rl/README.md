@@ -40,7 +40,7 @@ scripts/05_check_run.py                     # 校验 result.json / trajectory.{j
 | `r2e_gym` | ~4.6K（全集 8.1K / 13 repo） | 代码 | `r2e_gym` | ✅ 训练 | 与 SWE-Bench repo 不重叠；DeepSWE 用它 + 100 轮上限做 RL；镜像 `namanjain12/<repo>_final:<commit>` |
 | `swe_rebench` | `nebius/SWE-rebench` filtered | 代码(Python) | `swe_rebench` | ✅ 训练 | CC-BY-4.0；镜像 `swerebench/sweb.eval.x86_64.<id>` |
 | `terminal_bench` | 89（2.1） | terminal | `terminal_bench` | ✅ 训练+验证 | **2.0 是同一批 89 题的旧版，别同时启用**；Apache-2.0 |
-| `swe_bench_verified` | 500 | 代码 | `swe_bench` | ✅ 验证(抽 50) | 标准评测 |
+| `swe_bench_verified` | 500 | 代码 | `swe_bench` | ✅ 离线评测（全量 500，`sample: null`） | 标准评测 |
 | `swe_bench_pro` | 731 public | 代码(长程硬) | `swe_bench_pro` | ⬜ 默认关 | 平均改 107 行 / 4.1 文件，最贴近 50–100 轮；需额外 run_scripts；镜像 `jefzda/sweap-images:<tag>` |
 | `swe_bench_multilingual` | — | 代码(多语言) | `swe_bench_multilingual` | ⬜ 默认关 | OOD 评测 |
 | `swe_rebench_v2` | 32,079（20 语言） | 代码(多语言) | 未适配 | ⬜ 默认关 | schema 与 V1 不同（`image_name`、`install` 变列表、`meta.llm_metadata`），脚本会明确报错 |
@@ -64,8 +64,9 @@ python scripts/01_prepare_data.py --recipe configs/data_recipe.yaml --out-dir "$
 ```
 
 处理阶段做的事：行级校验（黑盒 harness 消息约束、task name 必须能在 task config 命中）→ 去重（task+instance_id）
-→ **去污染**（训练行与**外部基准**的 instance_id / (repo, base_commit) / repo 冲突即剔除）→ Terminal-Bench 专项
-（剔除 `allow_internet=false`、按行注入 `agent.run_timeout`）→ **同分布验证留出** → 配比（`repeat` 抬权重、`max_share` 确定性截断）。
+→ **去污染**（训练行与**外部基准**的 instance_id / (repo, base_commit) / repo 冲突即剔除；instance_id 不带任务名，
+跨数据集比较 —— 训练来源名 `swe_rebench`/`r2e_gym` 与基准名 `swe_bench` 不同，带名字会让去污染永不触发）→ Terminal-Bench 专项
+（剔除 `allow_internet=false`、按行注入 `agent.run_timeout`）→ 配比（`max_share` 确定性截断，**先于留出**）→ **同分布验证留出** → `repeat` 展开。
 
 产物三个清单，含义不同，别混：
 
@@ -73,7 +74,7 @@ python scripts/01_prepare_data.py --recipe configs/data_recipe.yaml --out-dir "$
 |---|---|---|
 | `train_files.txt` | 训练集 | `data.train_files` |
 | `val_files.txt` | **同分布 val**（从训练来源里分层留出） | `data.val_files`（在线验证） |
-| `eval_files.txt` | **外部基准**（SWE-Bench Verified / Pro / Multilingual） | 离线评测，分布不同，单独报告 |
+| `eval_files.txt` | **外部基准**（SWE-Bench Verified / Pro / Multilingual） | 离线评测，分布不同，单独报告（本目录暂未提供离线评测脚本，需自行用 uni-agent 推理入口跑） |
 
 ## 验证设计：用真实训练分布来 val
 
@@ -81,12 +82,12 @@ python scripts/01_prepare_data.py --recipe configs/data_recipe.yaml --out-dir "$
 
 1. **按 repo 分层**：每层配额按层大小比例分配（最大余数法），每层至少留 1 行给训练；
 2. **层内按难度等距抽样**：先按 gold patch 改动行数排序，再等距取点，保证留出集的难度分布与该层一致；
-3. **按训练配比分配总量**：`validation.in_distribution.total`（默认 200）按各来源 `unique × repeat` 的权重分配，`min_per_source` 保证小来源不会在 val 里消失；
-4. **确定性**：无随机数，结果完全由输入决定，可复现。
+3. **按训练配比分配总量**：`validation.in_distribution.total`（默认 200）按各来源 `unique × repeat` 的权重分配，`min_per_source` 保证小来源不会在 val 里消失；`role: both` 的来源（Terminal-Bench）已按固定种子切好 train/val，**不再二次留出**；
+4. **确定性**：留出与 `max_share` 截断均无随机数（等距取点），结果完全由输入决定，可复现；只有 Terminal-Bench 的 70/19 切分和外部基准抽样用固定种子 `random.Random(0)`。
 
 外部基准（SWE-Bench Verified 等）**不进在线 val**：它们分布不同，只用于离线评测 + 训练去污染。
 
-门禁（[11_check_validation.py](scripts/11_check_validation.py) 会**重读 parquet 独立复算**，不信任 01 的结论）：
+门禁（[11_check_validation.py](scripts/11_check_validation.py) 会**重读 parquet 独立复算**，阈值取自 `configs/data_recipe.yaml` 的 `validation.in_distribution`，不信任 01 的报告）：
 
 ```bash
 python scripts/11_check_validation.py --data-dir "$DATA_DIR"     # 任一门禁不过即非 0 退出
@@ -96,6 +97,7 @@ python scripts/11_check_validation.py --data-dir "$DATA_DIR"     # 任一门禁�
 |---|---|---|
 | `train ∩ val` instance 重叠 | 必须为 0 | 同分布 val 与训练互斥 |
 | `train ∩ eval` instance 重叠 | 必须为 0 | 去污染真的生效 |
+| train/val 里的 task 名 | 必须在 `task_config_*.yaml` 有条目 | rollout 时找不到 task 会静默 0 分 |
 | 来源占比 L1 距离 | ≤ 0.05 | val 的来源配比与 train 一致 |
 | val repo 覆盖率 | ≥ 0.90 | val 的题所在 repo 在 train 里出现过（同分布的定义） |
 | 难度分桶 L1 距离 | ≤ 0.25 | val 的难度分布与 train 一致 |
@@ -120,7 +122,7 @@ head -n 50 "$DATA_DIR/images.txt" | xargs -P 4 -I{} docker pull {}
 | 日志 | `tee -a $LOG_DIR/${RUN_NAME}.log`（`PYTHONUNBUFFERED=1`） | Ray job 日志 |
 | 适合 | 集群已按 reasoning_rl 的方式跑起来、想沿用同一套习惯 | 需要把依赖随 job 一起分发 |
 
-两者 hydra 参数一致（同一套 uni-agent framework 接线），只是提交与依赖分发方式不同。
+两者 framework 接线一致，但 **hydra 参数不完全相同**：`launch_train.sh` 额外设了 HF 导出（`save_contents` 含 `hf_model`）、`session_timeout_seconds`、vLLM `weight_nz_mode=0`、`trainer.max_actor_ckpt_to_keep`、`trainer.validation_data_dir`、`use_rollout_log_probs`；env 变量名也不同（`TOTAL_STEPS` / `RUN_NAME` vs `TOTAL_TRAINING_STEPS` / `EXP_NAME`）。
 `04_train_npu_dense.sh` 只支持 colocate；**fully async 用 `launch_train.sh`**（见下）。
 
 ## Fully async 实验（separate_async）
@@ -134,13 +136,17 @@ head -n 50 "$DATA_DIR/images.txt" | xargs -P 4 -I{} docker pull {}
 | `sync` | 同步，调试用 |
 
 ```bash
-# fully async：训练池 2x16，rollout 池 2x16，权重每 4 个 train step 同步一次
+# fully async：训练池 2x16，rollout 池 2x16，权重每 2 个 train step 同步一次
+# PARAMETER_SYNC_STEP 必须满足 train_batch_size == PARAMETER_SYNC_STEP * PPO_MINI_BATCH_SIZE（32 == 2 * 16），
+# 否则 verl 断言失败；脚本会在启动前 fail-fast
 TRAINER_MODE=separate_async \
 ROLLOUT_NNODES=2 ROLLOUT_NGPUS_PER_NODE=16 \
-PARAMETER_SYNC_STEP=4 \
+PARAMETER_SYNC_STEP=2 \
 SESSION_TIMEOUT_SECONDS=6600 \
 CONCURRENCY=512 GATEWAY_COUNT=16 \
 bash scripts/launch_train.sh
+# 注：CONCURRENCY=512 是 4 节点 64 卡的取值；只有 32 卡（训练 16 + rollout 16）时用 64 左右，
+# 256 就会 KV 缓存排队 + 沙箱容器过载
 
 # 冒烟（2 step / bsz8 x n2 / 20 轮）
 TRAINER_MODE=separate_async ROLLOUT_NNODES=1 ROLLOUT_NGPUS_PER_NODE=8 SMOKE=1 bash scripts/launch_train.sh
@@ -152,15 +158,17 @@ fully async 相对 colocate 的差异（脚本已自动处理）：
 - 显式设置 `actor_rollout_ref.rollout.nnodes` / `n_gpus_per_node`（rollout 池），训练池仍是 `trainer.nnodes` / `n_gpus_per_node`；
 - `bypass_mode=True` 时额外加 `+actor_rollout_ref.actor.use_rollout_log_probs=True`（官方 dsh recipe 同款）；
 - 建议设 `SESSION_TIMEOUT_SECONDS`（> `AGENT_RUN_TIMEOUT` + 评测时间）：不设的话卡死的 session 会一直占并发槽位拖住 batch；
-- 并发上限：`max_concurrent_sessions ≥ train_bsz × n × (1 + num_warmup_batches)`，脚本启动时会打印在飞上限；
-- Ray 资源：训练池 + rollout 池的卡数都要在集群里；`AUTO_START_RAY=1` 时若没集群会按总量起 head（NPU 用 `--resources={"NPU": N}`，GPU 设 `RAY_RESOURCE_KEY=GPU`）；
-- 关键开关通过 `ray_kwargs.ray_init.runtime_env.env_vars.*` 注入每个 actor（`SANDBOX_*`、`TQ_*`、多节点 NPU 的 `NCCL_P2P_DISABLE/SHM_DISABLE`），并按官方 recipe 的坑预先放好 `TRANSFER_QUEUE_ENABLE=""` 占位、不设 `PYTHONPATH`。设 `RAY_INIT_ENV_VARS=0` 可关闭（退回依赖节点环境）。
+- 并发上限：`max_concurrent_sessions ≤ train_bsz × n × (1 + num_warmup_batches)`，脚本启动时会打印在飞上限；超过只会排队，低于则 rollout 被限流；
+- Ray 资源：`AUTO_START_RAY=1` 时若没集群会按**本节点**卡数起 head（`--resources={"NPU": NGPUS_PER_NODE}`，GPU 设 `RAY_RESOURCE_KEY=GPU`）；**其余节点必须手动组网**（`AUTO_START_RAY` 不会自动加入）：
+  `ray start --address=<head_ip>:6379 --resources='{"NPU": 16}'`；
+- 关键开关通过 `ray_kwargs.ray_init.runtime_env.env_vars.*` 注入每个 actor（`SANDBOX_*`、`TQ_*`、多节点 NPU 的 `NCCL_P2P_DISABLE/SHM_DISABLE`，以及 `HCCL_*` / `VLLM_USE_V1` / `TASK_QUEUE_ENABLE` 等 NPU 开关，避免 worker 节点漏 source `env/npu_env.sh`），并按官方 recipe 的坑预先放好 `TRANSFER_QUEUE_ENABLE=""` 占位、不设 `PYTHONPATH`。设 `RAY_INIT_ENV_VARS=0` 可关闭（退回依赖节点环境）。
 
 ## 已验证的约束（改配置前必读）
 
 | 约束 | 说明 |
 |---|---|
 | 必须用 uni-agent 自带 pinned verl | 本仓库 fork 的 verl 没有 `agent_framework`；用独立 venv，`pip install --no-deps -e ./verl` |
+| `separate_async` 断言 | `train_batch_size == PARAMETER_SYNC_STEP × PPO_MINI_BATCH_SIZE`（verl `trainer_separate_async.py`），不满足直接 AssertionError；`launch_train.sh` 启动前会 fail-fast |
 | Docker provider **无 reverse tunnel** | 禁止 `sandbox.sandbox_kwargs.proxy_port`（会直接报错）；容器必须能**直连** Gateway，所以每节点要设 `UNI_AGENT_GATEWAY_BIND_ADDRESS`（裸 IP，`ray start` 之前） |
 | `sandbox_kwargs` 只吃 DockerSandbox 参数 | `run_args / pull_policy / pull_timeout / start_timeout / docker_binary / container_name`；openyuanrong 的 `env` / `add_to_path` 搬过来会 TypeError |
 | `image_mounts` 需要 containerd image store | sidecar 用 `docker run --mount type=image` 挂载；不可用时降级为 `run_args: ["-v", "<共享目录>:/opt/claude-code"]` |
@@ -232,7 +240,7 @@ RESUME_MODE=resume_path RESUME_FROM_PATH=<ckpt>/global_step_N bash scripts/launc
 | 镜像 / registry / image_map | `REGISTRY`、`CLAUDE_TOOL_IMAGE`、`HERMES_TOOL_IMAGE`、`SWE_*_IMAGE_PREFIX` |
 | 并行与显存 | `TP` / `PP` / `CP` / `GEN_TP` / `ROLLOUT_GPU_MEM_UTIL` / `ROLLOUT_MAX_NUM_SEQS` |
 | 并发 | `CONCURRENCY`（≤ `TRAIN_PROMPT_BSZ × N_RESP_PER_PROMPT × (1 + NUM_WARMUP_BATCHES)`）、`GATEWAY_COUNT`、`NUM_AGENT_WORKERS`、`SANDBOX_STARTUP_CONCURRENCY` |
-| 数据配比 | `configs/data_recipe.yaml`（`repeat`、`terminal_bench_train_size`、`sample`、`terminal_bench_run_timeout_margin`、`filters.min_terminal_bench_agent_timeout`） |
+| 数据配比 | `configs/data_recipe.yaml`（`repeat`、`terminal_bench.train_size`、`sample`、`terminal_bench_run_timeout_margin`、`filters.min_terminal_bench_agent_timeout`） |
 | 算法 | `ADV_ESTIMATOR` / `LOSS_MODE` / `CLIP_RATIO_*` / `FILTER_GROUPS` / `MASK_UNFINISHED_EPISODE` / `TRAJECTORY_SELECTION` |
 | 续训 / 导出 HF | `RESUME_MODE` + `RESUME_FROM_PATH`（`RESUME_LOAD_MODEL_ONLY=1` 只加载模型）、`SAVE_HF_MODEL`（默认 1，额外存 `hf_model`） |
 
@@ -265,5 +273,5 @@ RESUME_MODE=resume_path RESUME_FROM_PATH=<ckpt>/global_step_N bash scripts/launc
 - `smoke_infer_entry.py` 是对上游 `parallel_infer_verl.py` 的薄包装，只为显式设 `trainer.device=npu`（推理路径主要靠 verl 平台自动探测）；若上游后续暴露该参数，可直接换回上游脚本。
 - `10_fetch_datasets.py` / 新版 `01_prepare_data.py` / `11_check_validation.py` **尚未在集群上跑过**（本机无 HF/harbor/docker）。已验证的是：脚本编译通过、recipe 解析通过、纯函数单测通过（行级校验、TB 逐行 `run_timeout` 注入与剔除、`changed_lines`、去重、**分层留出的确定性/配额/互斥/难度分布**），`11_check_validation.py` 用真实 parquet 跑通正例（PASS）与两个反例（`train∩val`、`train∩eval` 重叠均被拦下），以及两份 task config 的 **6 个条目**全部通过真实 uni-agent pydantic 校验。
 - 许可待核实：R2E-Gym subset、SWE-bench Multilingual 的 license 字段在 recipe 里是 `null`（`[UNVERIFIED]`），正式使用前请自行确认；Terminal-Bench 2.1 的任务内容带 canary，官方声明不应进入训练语料——用作 RL 环境（不把题面当语料）一般可接受，但请按你们合规要求确认。
-- Terminal-Bench 只有 89 题：当前 70 题进训练（repeat 6 抬到约 15% 占比）、19 题进验证。占比过高会过拟合这 70 题，后续建议引入 R2E-Gym 或自建 terminal 任务扩量。
+- Terminal-Bench 只有 89 题：当前 70 题进训练（repeat 6 → 420 行，**约占训练行数 4~5%**，不是 15%）、19 题进验证（`role: both`，不再二次留出）。要抬高占比需调大 `repeat` 或用 `max_share` 压低代码来源；占比过高会过拟合这 70 题，后续建议引入 R2E-Gym 或自建 terminal 任务扩量。
 - 若需要 process reward / token-level reward，需要按 uni-agent 文档另做 token 对齐的 reward 契约（当前只支持 scalar episode reward）。

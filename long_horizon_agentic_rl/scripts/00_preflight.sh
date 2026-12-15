@@ -95,7 +95,7 @@ else
             fail "docker run --mount type=image 失败：daemon 未启用 containerd image store。降级方案见 README（用 run_args -v 绑定挂载替代 image_mounts）"
         fi
     else
-        warn "无法拉取 ${PROBE_IMAGE}，跳过 image_mounts 实测（请确认 registry/网络）"
+        fail "无法拉取探测镜像 ${PROBE_IMAGE}：image_mounts（containerd image store）与容器->Gateway 实测都无法进行；换 PROBE_IMAGE 或修 registry"
     fi
 
     df_line="$(docker system df --format '{{.Type}} {{.Reclaimable}}' 2>/dev/null | head -n 5 || true)"
@@ -230,10 +230,14 @@ bsz="${TRAIN_PROMPT_BSZ:-0}"
 n="${N_RESP_PER_PROMPT:-0}"
 warmup="${NUM_WARMUP_BATCHES:-0}"
 capacity=$(( bsz * n * (1 + warmup) ))
-if [[ "${capacity}" -gt 0 && "${CONCURRENCY:-0}" -gt "${capacity}" ]]; then
+if [[ "${capacity}" -le 0 ]]; then
+    warn "TRAIN_PROMPT_BSZ / N_RESP_PER_PROMPT / NUM_WARMUP_BATCHES 未导出，无法校验 CONCURRENCY"
+elif [[ "${CONCURRENCY:-0}" -gt "${capacity}" ]]; then
     warn "CONCURRENCY=${CONCURRENCY} 超过在飞上限 ${capacity}（bsz*n*(1+warmup)），多余 session 只会排队"
+elif [[ "${CONCURRENCY:-0}" -lt "${capacity}" ]]; then
+    warn "CONCURRENCY=${CONCURRENCY:-0} 低于在飞上限 ${capacity}：rollout 会被限流，吞吐达不到预期"
 else
-    pass "CONCURRENCY=${CONCURRENCY:-<unset>} <= 在飞上限 ${capacity}"
+    pass "CONCURRENCY=${CONCURRENCY:-<unset>} == 在飞上限 ${capacity}"
 fi
 if [[ -z "${SANDBOX_STARTUP_CONCURRENCY:-}" ]]; then
     warn "SANDBOX_STARTUP_CONCURRENCY 未设置：并发拉 SWE 镜像容易打爆磁盘/网络"

@@ -134,9 +134,12 @@ def check_sessions(log_dir: Path) -> None:
     if model_tokens and max(model_tokens) == 0:
         fail("所有 trajectory 的 model_token_count 都是 0：没有任何可训练 token")
     if rewards and max(rewards) == 0.0:
-        warn("所有 reward 都是 0：先确认是任务没解决，还是 tool parser / verifier 配置问题")
+        fail("所有 reward 都是 0：S2 验收要求 rm_scores 非全零（全 0 通常是 tool parser / verifier 配置问题）")
     if finished_counter.get("False", 0):
-        warn(f"{finished_counter['False']} 个 trajectory finished=False（超时/预算耗尽/崩溃）")
+        fail(
+            f"{finished_counter['False']} 个 trajectory finished=False（超时/预算耗尽/崩溃）："
+            "S2 验收要求全部 finished=true"
+        )
 
 
 def main() -> int:

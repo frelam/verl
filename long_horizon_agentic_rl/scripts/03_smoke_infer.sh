@@ -16,6 +16,8 @@ INFRA_ROOT="${INFRA_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 : "${MODEL_PATH:?需要 MODEL_PATH}"
 : "${RUNTIME_DIR:?需要 RUNTIME_DIR（共享存储）}"
 : "${DATA_DIR:?需要 DATA_DIR（共享存储）}"
+# Docker 无 reverse tunnel：容器必须直连 Gateway，缺这个变量 rollout 会全失败（且报错很隐蔽）
+: "${UNI_AGENT_GATEWAY_BIND_ADDRESS:?需要 UNI_AGENT_GATEWAY_BIND_ADDRESS（本节点容器可达的裸 IP）}"
 
 AGENT="${AGENT:-claude_code}"
 TOOL_PARSER="${TOOL_PARSER:-hermes}"
