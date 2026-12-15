@@ -64,7 +64,7 @@ def _load_npz(path: Path) -> dict[str, Any] | None:
         return {key: data[key] for key in data.files}
 
 
-def check_sessions(log_dir: Path) -> None:
+def check_sessions(log_dir: Path, *, min_turns: int | None = None, min_turn_fraction: float = 0.0) -> None:
     if not log_dir.is_dir():
         fail(f"log_dir 不存在: {log_dir}")
         return
@@ -126,6 +126,16 @@ def check_sessions(log_dir: Path) -> None:
         print(f"[check] reward: n={len(rewards)} mean={sum(rewards) / len(rewards):.4f} max={max(rewards):.4f}")
     if turns:
         print(f"[check] num_turns: mean={sum(turns) / len(turns):.1f} max={max(turns)}")
+        if min_turns is not None:
+            qualified = sum(turn >= min_turns for turn in turns)
+            fraction = qualified / len(turns)
+            print(f"[check] turns>={min_turns}: {qualified}/{len(turns)} ({fraction:.1%})")
+            if max(turns) < min_turns:
+                fail(f"没有 trajectory 达到 {min_turns} 轮，当前 max={max(turns)}")
+            if fraction < min_turn_fraction:
+                fail(
+                    f"达到 {min_turns} 轮的比例 {fraction:.1%} < 要求 {min_turn_fraction:.1%}"
+                )
     if model_tokens:
         print(f"[check] model_token_count: mean={sum(model_tokens) / len(model_tokens):.0f} max={max(model_tokens)}")
 
@@ -147,11 +157,23 @@ def main() -> int:
     parser.add_argument("--result-path", default=None, help="parallel_infer_verl 的 --result-path")
     parser.add_argument("--log-dir", required=True, help="uni-agent session 日志根目录")
     parser.add_argument("--expect-sessions", type=int, default=None, help="期望的 scored session 数")
+    parser.add_argument("--min-turns", type=int, default=None, help="pilot 门禁：至少一条 trajectory 达到该轮数")
+    parser.add_argument(
+        "--min-turn-fraction",
+        type=float,
+        default=0.0,
+        help="pilot 门禁：达到 --min-turns 的 trajectory 最低比例（0 到 1）",
+    )
     args = parser.parse_args()
+
+    if not 0.0 <= args.min_turn_fraction <= 1.0:
+        parser.error("--min-turn-fraction 必须在 [0, 1] 内")
 
     if args.result_path:
         check_result(Path(args.result_path), args.expect_sessions)
-    check_sessions(Path(args.log_dir))
+    check_sessions(
+        Path(args.log_dir), min_turns=args.min_turns, min_turn_fraction=args.min_turn_fraction
+    )
 
     if HARD_FAILURES:
         print(f"[check] 结果: FAILED（{len(HARD_FAILURES)} 项）", file=sys.stderr)

@@ -2,6 +2,10 @@
 
 在 OPD-merge 后的稠密 4–9B 模型上继续训练 **50–100 轮** 的 agentic 能力（写代码 + terminal 操作）。
 
+本方案的配置审查、数据/奖励取舍和 256K 分阶段运行建议见
+[DESIGN_REVIEW.md](DESIGN_REVIEW.md)。其中明确了一个重要边界：`max_turns=100` 是
+上限，不等于数据已经覆盖 50 轮任务，正式训练前必须用 pilot rollout 检查真实轮数。
+
 - 框架：[uni-agent](https://github.com/verl-project/uni-agent)（verl 官方长程 agent 训练框架，pinned verl `2bc6ac46`）
 - 黑盒 harness：`claude_code`（Claude Code CLI，Anthropic Messages 协议）、`hermes`（NousResearch hermes-agent，OpenAI Chat Completions 协议）——都跑在 sandbox 里，通过 **uni-agent Gateway** 驱动**你自己的模型**，产出 token 级轨迹用于 RL
 - 数据：**SWE-reBench**（代码）+ **Terminal-Bench 2.1**（terminal）；reward 用数据集自带 verifier（sandbox 内执行），不加 judge、不加过程奖励
@@ -82,7 +86,7 @@ python scripts/01_prepare_data.py --recipe configs/data_recipe.yaml --out-dir "$
 
 1. **按 repo 分层**：每层配额按层大小比例分配（最大余数法），每层至少留 1 行给训练；
 2. **层内按难度等距抽样**：先按 gold patch 改动行数排序，再等距取点，保证留出集的难度分布与该层一致；
-3. **按训练配比分配总量**：`validation.in_distribution.total`（默认 200）按各来源 `unique × repeat` 的权重分配，`min_per_source` 保证小来源不会在 val 里消失；`role: both` 的来源（Terminal-Bench）已按固定种子切好 train/val，**不再二次留出**；
+3. **按训练配比分配总量**：`validation.in_distribution.total`（默认 96）按各来源 `unique × repeat` 的权重分配，`min_per_source` 保证小来源不会在 val 里消失；`role: both` 的来源（Terminal-Bench）已按固定种子切好 train/val，**不再二次留出**；
 4. **确定性**：留出与 `max_share` 截断均无随机数（等距取点），结果完全由输入决定，可复现；只有 Terminal-Bench 的 70/19 切分和外部基准抽样用固定种子 `random.Random(0)`。
 
 外部基准（SWE-Bench Verified 等）**不进在线 val**：它们分布不同，只用于离线评测 + 训练去污染。
@@ -178,7 +182,7 @@ fully async 相对 colocate 的差异（脚本已自动处理）：
 | claude_code / hermes 的消息限制 | claude_code：至多 1 system + 1 user；hermes：至多 system+user 且恰好 1 条 user。`terminal_bench` 条目**不能**写 `prompt_template`（会覆盖数据集提示） |
 | hermes 官方只有推理脚本 | 训练启动器由 `launch_train.sh` / `04_train_npu_dense.sh` 提供（framework 接线与 claude_code 相同，只有 task config 不同） |
 | tool parser 必须匹配 chat template | `<tool_call>` JSON → `hermes`；`<function=` XML → `qwen3_coder`。不匹配则解析不到工具调用、reward 全 0 |
-| reward 链路 | Task 返回 `TaskResult(reward/accuracy/finished)` → `score_from_runner_result` → sparse `rm_scores`；`mask_unfinished_episode=True` 会把未正常结束 episode 的 loss mask 置零 |
+| reward 链路 | Task 返回 `TaskResult(reward/accuracy/finished)` → `score_from_runner_result` → sparse `rm_scores`；正式默认 `mask_unfinished_episode=False`，让 timeout 轨迹以低 reward 参与学习 |
 
 ## 快速开始（S0 → S4）
 
@@ -211,6 +215,11 @@ bash scripts/02_build_sidecars.sh --only all
 AGENT=claude_code LIMIT=2 bash scripts/03_smoke_infer.sh
 AGENT=hermes     LIMIT=2 bash scripts/03_smoke_infer.sh
 
+# pilot 通过后才进入 50+ 轮训练。这里要求至少 30% 的轨迹实际达到 50 轮，
+# 避免把 max_turns 上限误当成数据覆盖。
+python scripts/05_check_run.py --log-dir "$RUNTIME_DIR/logs/pilot" \
+  --min-turns 50 --min-turn-fraction 0.30
+
 # 6) S3 训练冒烟
 SMOKE=1 bash scripts/launch_train.sh
 
@@ -228,20 +237,21 @@ RESUME_MODE=resume_path RESUME_FROM_PATH=<ckpt>/global_step_N bash scripts/launc
 | S1 数据 + 镜像 | `raw/raw_manifest.json` 里每个数据集都有 resolved revision/commit；`data_report.json` 的条数/配比/剔除清单符合预期（去污染、`allow_internet=false`、短 `agent_timeout`）；**`11_check_validation.py` 全部门禁 PASS**；`images.txt` 能成功 pull 抽样；sidecar 推送成功。**建议再做一步**：把 `configs/task_config_*` 里某条目的 `run_oracle_solution` 临时置 true 跑 2 题（`terminal_bench` / `r2e_gym` / `swe_rebench` 各试一次），确认 docker 环境与 verifier 有效 |
 | S2 推理冒烟 | `05_check_run.py` PASS：scored session 数达标、`trajectory.json` 有 `finished=true`、`trajectory.npz` 里 `prompt_ids/response_ids/response_mask` 非空且 mask 求和等于 `model_token_count` |
 | S3 训练冒烟 | 2 step、bsz 8 × n 2、20 轮：无 OOM、梯度正常、`rm_scores` 非全零 |
-| S4 正式 | 50–100 轮、128K：盯 reward 均值（按 `swe_rebench` / `terminal_bench` 拆开）、`num_turns`（不应持续上涨）、timeout 比例、`finished=false` 比例、parse error |
+| S4 正式 | 50–100 轮、先 128K 后 256K：盯 reward 均值（按 `swe_rebench` / `terminal_bench` 拆开）、`num_turns`、达到 50 轮的比例、timeout 比例、`finished=false` 比例、parse error |
 
 ## 关键参数在哪改
 
 | 想改什么 | 改哪里 |
 |---|---|
 | 轮数预算（50–100）、agent 超时 | `env/cluster.env` 的 `MAX_TURNS` / `AGENT_RUN_TIMEOUT`（渲染进 task config） |
-| claude 上下文与自动压缩 | `MAX_CONTEXT_TOKENS` / `AUTO_COMPACT_WINDOW`（需 ≤ `MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH`） |
+| claude 上下文与自动压缩 | `MAX_CONTEXT_TOKENS` / `AUTO_COMPACT_WINDOW`（需 ≤ `MAX_MODEL_LEN`） |
+| 训练容量与分阶段长度 | `MAX_MODEL_LEN`、`MAX_PROMPT_LENGTH`、`MAX_RESPONSE_LENGTH`。先 131072 pilot，再 262144 |
 | hermes 单轮输出上限 | `MAX_TOKENS_PER_TURN` |
 | 镜像 / registry / image_map | `REGISTRY`、`CLAUDE_TOOL_IMAGE`、`HERMES_TOOL_IMAGE`、`SWE_*_IMAGE_PREFIX` |
 | 并行与显存 | `TP` / `PP` / `CP` / `GEN_TP` / `ROLLOUT_GPU_MEM_UTIL` / `ROLLOUT_MAX_NUM_SEQS` |
 | 并发 | `CONCURRENCY`（≤ `TRAIN_PROMPT_BSZ × N_RESP_PER_PROMPT × (1 + NUM_WARMUP_BATCHES)`）、`GATEWAY_COUNT`、`NUM_AGENT_WORKERS`、`SANDBOX_STARTUP_CONCURRENCY` |
 | 数据配比 | `configs/data_recipe.yaml`（`repeat`、`terminal_bench.train_size`、`sample`、`terminal_bench_run_timeout_margin`、`filters.min_terminal_bench_agent_timeout`） |
-| 算法 | `ADV_ESTIMATOR` / `LOSS_MODE` / `CLIP_RATIO_*` / `FILTER_GROUPS` / `MASK_UNFINISHED_EPISODE` / `TRAJECTORY_SELECTION` |
+| 算法 | `ADV_ESTIMATOR` / `LOSS_MODE` / `CLIP_RATIO_*` / `FILTER_GROUPS_METRIC` / `USE_KL_LOSS` / `KL_LOSS_COEF` / `MASK_UNFINISHED_EPISODE` / `TRAJECTORY_SELECTION` |
 | 续训 / 导出 HF | `RESUME_MODE` + `RESUME_FROM_PATH`（`RESUME_LOAD_MODEL_ONLY=1` 只加载模型）、`SAVE_HF_MODEL`（默认 1，额外存 `hf_model`） |
 
 ## 风险与应对
@@ -252,10 +262,10 @@ RESUME_MODE=resume_path RESUME_FROM_PATH=<ckpt>/global_step_N bash scripts/launc
 4. **`--network none`**：Terminal-Bench 中 `allow_internet=false` 的任务已在 `01_prepare_data.py` 里剔除（配置层无法覆盖 docker 的 `--network none`）。
 5. **tool parser / chat template 不匹配** → 全 0 分；`00_preflight.sh` 会从 `tokenizer_config.json` 推断并强校验。
 6. **verl 冲突**：独立 venv 只装 uni-agent pinned verl；本仓库 fork 不要装进同一环境。
-7. **显存 / CP**：128K × 4–9B 需要 `CP ≥ 8` + 全重算 + param/optimizer offload；`OVERRIDE_MAX_POSITION_EMBEDDINGS` 默认开启（把 `max_position_embeddings` 覆盖到 `max_model_len`），若模型已用 rope_scaling 扩过上下文请设为 0。
+7. **显存 / CP**：128K 到 256K × 4–9B 需要 `CP ≥ 8` + 全重算 + param/optimizer offload；`OVERRIDE_MAX_POSITION_EMBEDDINGS` 默认开启（把 `max_position_embeddings` 覆盖到 `max_model_len`），若模型已用 rope_scaling 扩过上下文请设为 0。
 8. **磁盘与镜像体积**：SWE 镜像单实例数 GB → 预拉子集、定期 `docker system prune`、`SANDBOX_STARTUP_CONCURRENCY` 限流。
 9. **超时链**：`sandbox.runtime_timeout` > `agent.run_timeout` + verifier。Terminal-Bench 的 `runtime_timeout` 来自 parquet 行、容器到点即退出，所以 `01_prepare_data.py` 会**按行注入** `agent.run_timeout = min(AGENT_RUN_TIMEOUT, agent_timeout - margin)`，并剔除扣完 margin 仍 < 900s 的题（hermes 需要 >600s 收尾）。
-10. **未完成 episode**：`MASK_UNFINISHED_EPISODE=True` 只把 loss mask 置零，轨迹仍进 GRPO 分组基线；若未完成比例过高，先降并发/加超时，而不是关掉这个开关。
+10. **未完成 episode**：正式默认 `MASK_UNFINISHED_EPISODE=False`，timeout 会作为低 reward 参与相对优势。若基础设施失败比例过高，先降并发/加超时或修复镜像，确认环境稳定后再训练。
 11. **sidecar 必须挂进每一个 task 条目**（含 `terminal_bench`）：任务镜像里没有 `claude` / `/opt/hermes`，漏挂会退化成安装失败或退出码 127，然后被 task 吞掉 → **静默 0 分**。
 12. **image_map 的 tag**：`to` 不带 tag 时 docker 按 `:latest` 解析。私有镜像必须与源镜像同名同 tag 约定；若镜像按官方 openyuanrong 约定打成了 `:v2`，需要把模板里的 `to` 改成 `"<prefix>/**:v2"`。
 13. **hermes 的 PATH 覆盖**：Docker 不展开 `$PATH`，`run_args --env PATH=...` 是整体覆盖，所以模板把常见 conda 路径都列全了；SWE 的 reward 评测不受影响（它自己 `source /opt/miniconda3/bin/activate`）。
@@ -273,5 +283,5 @@ RESUME_MODE=resume_path RESUME_FROM_PATH=<ckpt>/global_step_N bash scripts/launc
 - `smoke_infer_entry.py` 是对上游 `parallel_infer_verl.py` 的薄包装，只为显式设 `trainer.device=npu`（推理路径主要靠 verl 平台自动探测）；若上游后续暴露该参数，可直接换回上游脚本。
 - `10_fetch_datasets.py` / 新版 `01_prepare_data.py` / `11_check_validation.py` **尚未在集群上跑过**（本机无 HF/harbor/docker）。已验证的是：脚本编译通过、recipe 解析通过、纯函数单测通过（行级校验、TB 逐行 `run_timeout` 注入与剔除、`changed_lines`、去重、**分层留出的确定性/配额/互斥/难度分布**），`11_check_validation.py` 用真实 parquet 跑通正例（PASS）与两个反例（`train∩val`、`train∩eval` 重叠均被拦下），以及两份 task config 的 **6 个条目**全部通过真实 uni-agent pydantic 校验。
 - 许可待核实：R2E-Gym subset、SWE-bench Multilingual 的 license 字段在 recipe 里是 `null`（`[UNVERIFIED]`），正式使用前请自行确认；Terminal-Bench 2.1 的任务内容带 canary，官方声明不应进入训练语料——用作 RL 环境（不把题面当语料）一般可接受，但请按你们合规要求确认。
-- Terminal-Bench 只有 89 题：当前 70 题进训练（repeat 6 → 420 行，**约占训练行数 4~5%**，不是 15%）、19 题进验证（`role: both`，不再二次留出）。要抬高占比需调大 `repeat` 或用 `max_share` 压低代码来源；占比过高会过拟合这 70 题，后续建议引入 R2E-Gym 或自建 terminal 任务扩量。
+- Terminal-Bench 只有 89 题：当前 70 题进训练（repeat 10，目标约 8--12%，最终比例以 `data_report.json` 为准）、19 题进验证（`role: both`，不再二次留出）。不要继续无上限增大 repeat，重复题会过拟合，后续应引入自建 terminal 任务扩量。
 - 若需要 process reward / token-level reward，需要按 uni-agent 文档另做 token 对齐的 reward 契约（当前只支持 scalar episode reward）。

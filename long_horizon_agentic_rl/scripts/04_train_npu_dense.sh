@@ -55,19 +55,23 @@ loss_mode="${LOSS_MODE:-vanilla}"
 loss_agg_mode="${LOSS_AGG_MODE:-token-mean}"
 use_kl_in_reward="${USE_KL_IN_REWARD:-False}"
 kl_coef="${KL_COEF:-0.0}"
-use_kl_loss="${USE_KL_LOSS:-False}"
-kl_loss_coef="${KL_LOSS_COEF:-0.0}"
+use_kl_loss="${USE_KL_LOSS:-True}"
+kl_loss_coef="${KL_LOSS_COEF:-0.001}"
 clip_ratio_low="${CLIP_RATIO_LOW:-0.2}"
 clip_ratio_high="${CLIP_RATIO_HIGH:-0.28}"
 clip_ratio_c="${CLIP_RATIO_C:-10.0}"
 filter_zero_adv_groups="${FILTER_ZERO_ADV_GROUPS:-True}"
-filter_groups_metric="${FILTER_GROUPS_METRIC:-acc}"
+filter_groups_metric="${FILTER_GROUPS_METRIC:-score}"
 actor_lr="${ACTOR_LR:-1e-6}"
 
 # ---------------------------------------------------------------- 长度 / 并行
-max_prompt_length="${MAX_PROMPT_LENGTH:-8192}"
-max_response_length="${MAX_RESPONSE_LENGTH:-128000}"
-max_model_len=$((max_prompt_length + max_response_length))
+max_prompt_length="${MAX_PROMPT_LENGTH:-65536}"
+max_response_length="${MAX_RESPONSE_LENGTH:-196608}"
+max_model_len="${MAX_MODEL_LEN:-$((max_prompt_length + max_response_length))}"
+if (( max_model_len < max_prompt_length + max_response_length )); then
+    echo "[train] ERROR: MAX_MODEL_LEN 小于 MAX_PROMPT_LENGTH+MAX_RESPONSE_LENGTH" >&2
+    exit 2
+fi
 train_tp="${TP:-2}"
 train_pp="${PP:-1}"
 train_cp="${CP:-8}"
@@ -78,7 +82,7 @@ log_prob_micro_batch_size_per_gpu="${LOG_PROB_MICRO_BATCH_SIZE_PER_GPU:-1}"
 actor_ppo_max_token_len=$((max_model_len / train_cp))
 infer_ppo_max_token_len=$((max_model_len / train_cp))
 rollout_max_num_seqs="${ROLLOUT_MAX_NUM_SEQS:-16}"
-rollout_max_num_batched_tokens="${ROLLOUT_MAX_NUM_BATCHED_TOKENS:-${max_model_len}}"
+rollout_max_num_batched_tokens="${ROLLOUT_MAX_NUM_BATCHED_TOKENS:-65536}"
 rollout_gpu_memory_utilization="${ROLLOUT_GPU_MEM_UTIL:-0.7}"
 
 USE_MBRIDGE="${USE_MBRIDGE:-True}"
@@ -113,10 +117,10 @@ train_prompt_bsz="${TRAIN_PROMPT_BSZ:-32}"
 n_resp_per_prompt="${N_RESP_PER_PROMPT:-8}"
 train_prompt_mini_bsz="${PPO_MINI_BATCH_SIZE:-16}"
 num_warmup_batches="${NUM_WARMUP_BATCHES:-1}"
-CONCURRENCY="${CONCURRENCY:-256}"
+CONCURRENCY="${CONCURRENCY:-64}"
 GATEWAY_COUNT="${GATEWAY_COUNT:-8}"
 NUM_AGENT_WORKERS="${NUM_AGENT_WORKERS:-32}"
-MASK_UNFINISHED_EPISODE="${MASK_UNFINISHED_EPISODE:-True}"
+MASK_UNFINISHED_EPISODE="${MASK_UNFINISHED_EPISODE:-False}"
 TRAJECTORY_SELECTION="${TRAJECTORY_SELECTION:-longest}"
 rollout_mode="${ROLLOUT_MODE:-async}"
 rollout_name="${ROLLOUT_NAME:-vllm}"

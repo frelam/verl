@@ -81,8 +81,10 @@ datasets:
     license: apache-2.0
     max_instances: null
     train_size: 70              # 固定种子切 70 题进训练，其余进同分布验证
-    repeat: 6                   # 复制以把 terminal 占比抬到 ~15%
-    max_share: 0.20
+    # 只有 70 个训练任务，重复太多会把模型记住题面。这个重复倍数只是
+    # 用来把 terminal 提升到约 8--12% 的混合比例，实际占比以 data_report 为准。
+    repeat: 10
+    max_share: 0.15
 
   # ---------------------------------------------------------------- 外部基准（分布不同，单独报告）
   swe_bench_verified:
@@ -133,8 +135,9 @@ filters:
   # Docker provider 下 allow_internet=false 的任务会被追加 --network none，
   # 黑盒 harness 无法访问 Gateway —— 必须在数据侧剔除（配置无法覆盖）。
   drop_terminal_bench_without_internet: true
-  # 可选：剔除 agent_timeout 小于该值（秒）的 Terminal-Bench 题；null = 不按时间过滤
-  min_terminal_bench_agent_timeout: null
+  # 长程目标不适合只有几分钟预算的 terminal 题。这个门槛只作用于
+  # Terminal-Bench，SWE 任务仍由其 sandbox/runtime timeout 控制。
+  min_terminal_bench_agent_timeout: 1800
   # Terminal-Bench 逐行注入 agent.run_timeout 时留的余量（秒）
   terminal_bench_run_timeout_margin: 60
   # 同源内按 (task, instance_id) 去重
@@ -143,10 +146,14 @@ filters:
     enabled: true
     # 只针对**外部基准**（role=eval）：训练行与外部基准的 instance_id / (repo, base_commit) 冲突则剔除
     drop_matching_instances: true
-    # 训练行所在 repo 出现在外部基准里则剔除（比 instance 级更严）
-    drop_repos_in_eval: true
+    # 不按 repo 整体剔除。SWE-reBench 与 Verified 共享大量成熟仓库，
+    # repo 级剔除会删除几乎所有代码训练题。instance/base_commit 级去重已经
+    # 防止题目泄漏，仓库内其它 issue 仍然是有价值的泛化训练样本。
+    drop_repos_in_eval: false
   # 可选：按 gold patch 改动行数过滤过简单的题（长程训练建议 >= 5~10）；null = 不过滤
-  min_changed_lines: null
+  # 去掉明显的一行修复，避免 RL 预算被短、低难度样本消耗。没有 patch
+  # （例如 Terminal-Bench）的任务不受此过滤影响。
+  min_changed_lines: 3
 
 # ---------------------------------------------------------------- 验证设计
 # 在线验证必须与训练**同分布**：从每个训练来源里按 repo 分层、组内按难度等距抽样留出，
@@ -155,8 +162,8 @@ filters:
 validation:
   in_distribution:
     enabled: true
-    total: 200                 # 在线 val 总题数（按训练配比分配到各来源）
-    min_per_source: 20         # 每个来源至少留这么多（避免小来源在 val 里消失）
+    total: 96                  # 长程 rollout 很昂贵，在线 val 保持小而稳定
+    min_per_source: 16         # 每个来源至少留这么多（避免小来源在 val 里消失）
     # 门禁（scripts/11_check_validation.py 会校验，超标即非 0 退出）
     max_source_share_deviation: 0.05   # train vs val 的来源占比最大允许偏差
     min_repo_coverage: 0.90            # val 中至少 90% 的题所在 repo 在 train 里出现过

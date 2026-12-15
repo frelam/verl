@@ -81,9 +81,15 @@ train_tp="${TP:-2}"
 train_pp="${PP:-1}"
 train_cp="${CP:-8}"
 gen_tp="${GEN_TP:-2}"
-max_prompt_length="${MAX_PROMPT_LENGTH:-8192}"
-max_response_length="${MAX_RESPONSE_LENGTH:-128000}"
-max_model_len=$((max_prompt_length + max_response_length))
+max_prompt_length="${MAX_PROMPT_LENGTH:-65536}"
+max_response_length="${MAX_RESPONSE_LENGTH:-196608}"
+# 允许把同一套配置分阶段跑在 128K / 256K 上。显式 MAX_MODEL_LEN 时，
+# 它必须覆盖 prompt + response，否则 Gateway 与 vLLM 的容量会不一致。
+max_model_len="${MAX_MODEL_LEN:-$((max_prompt_length + max_response_length))}"
+if (( max_model_len < max_prompt_length + max_response_length )); then
+    echo "ERROR: MAX_MODEL_LEN=${max_model_len} 小于 MAX_PROMPT_LENGTH+MAX_RESPONSE_LENGTH=$((max_prompt_length + max_response_length))" >&2
+    exit 2
+fi
 max_num_tokens=$((max_model_len / train_cp))
 
 train_batch_size="${TRAIN_PROMPT_BSZ:-32}"
@@ -108,7 +114,7 @@ LOG_VAL_GENERATIONS="${LOG_VAL_GENERATIONS:-10}"
 VAL_DUMP_DIR="${VAL_DUMP_DIR:-}"
 RESUME_MODE="${RESUME_MODE:-auto}"
 FILTER_GROUPS="${FILTER_GROUPS:-1}"
-MASK_UNFINISHED_EPISODE="${MASK_UNFINISHED_EPISODE:-True}"
+MASK_UNFINISHED_EPISODE="${MASK_UNFINISHED_EPISODE:-False}"
 TRAJECTORY_SELECTION="${TRAJECTORY_SELECTION:-longest}"
 
 if [ "${SMOKE}" = "1" ]; then
@@ -214,7 +220,9 @@ ALGO=(
 if [ "${FILTER_GROUPS}" = "1" ]; then
     ALGO+=(
         "++algorithm.filter_groups.enable=True"
-        "++algorithm.filter_groups.metric=${FILTER_GROUPS_METRIC:-acc}"
+        # runner scorer 同时提供 score 与 acc。score 能保留 verifier 的部分分，
+        # 对 Terminal-Bench 比二值 acc 更适合作为 DAPO 混合组过滤指标。
+        "++algorithm.filter_groups.metric=${FILTER_GROUPS_METRIC:-score}"
         "++algorithm.filter_groups.max_inflight_gen_batches=${FILTER_GROUPS_INFLIGHT:-1}"
     )
 fi
@@ -224,8 +232,8 @@ ACTOR=(
     actor_rollout_ref.model.use_remove_padding=False
     actor_rollout_ref.actor.policy_loss.loss_mode="${LOSS_MODE:-vanilla}"
     actor_rollout_ref.actor.checkpoint.strict=False
-    actor_rollout_ref.actor.use_kl_loss="${USE_KL_LOSS:-False}"
-    actor_rollout_ref.actor.kl_loss_coef="${KL_LOSS_COEF:-0.0}"
+    actor_rollout_ref.actor.use_kl_loss="${USE_KL_LOSS:-True}"
+    actor_rollout_ref.actor.kl_loss_coef="${KL_LOSS_COEF:-0.001}"
     actor_rollout_ref.actor.clip_ratio_low="${CLIP_RATIO_LOW:-0.2}"
     actor_rollout_ref.actor.clip_ratio_high="${CLIP_RATIO_HIGH:-0.28}"
     actor_rollout_ref.actor.clip_ratio_c="${CLIP_RATIO_C:-10.0}"
@@ -304,7 +312,9 @@ ROLLOUT=(
     actor_rollout_ref.rollout.prompt_length="${max_prompt_length}"
     actor_rollout_ref.rollout.response_length="${max_response_length}"
     actor_rollout_ref.rollout.max_model_len="${max_model_len}"
-    actor_rollout_ref.rollout.max_num_batched_tokens="${ROLLOUT_MAX_NUM_BATCHED_TOKENS:-${max_model_len}}"
+    # 256K 上限不等于一次 batch 要预留 256K token，默认分块 prefill，
+    # 避免长尾 session 把 rollout KV cache 一次性吃满。
+    actor_rollout_ref.rollout.max_num_batched_tokens="${ROLLOUT_MAX_NUM_BATCHED_TOKENS:-65536}"
     actor_rollout_ref.rollout.max_num_seqs="${rollout_max_seqs}"
     actor_rollout_ref.rollout.enable_chunked_prefill=True
     +actor_rollout_ref.rollout.enable_sleep_mode=True
