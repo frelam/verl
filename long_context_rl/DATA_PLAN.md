@@ -4,6 +4,8 @@
 
 本目录只实现单轮、无工具调用的 long-context RL。它从已有长上下文 checkpoint 学习检索、跨文档整合、表格聚合、引用和证据不足时拒答。
 
+长上下文 agentic 轨迹属于前置 SFT 数据方向，不进入这个 RL 配方。新增的 `scripts/build_agentic_sft.py` 只做轨迹过滤和对话格式导出，要求输入本身已有足够长的上下文和多轮工具交互。它不负责下载、许可批准、伪造工具返回或训练。优先从经许可审查的真实工具轨迹中筛选长样本，保留 assistant tool calls 与真实 tool observations，并按目标训练 tokenizer 筛到各长度桶。短轨迹应作为普通 agentic SFT 数据使用，不要填入无关文档后宣称为长轨迹。
+
 RL 不能补出模型尚未学会的位置外推能力。进入本阶段前，候选 Qwen3-4B YaRN checkpoint 必须在目标 RoPE 配置下实际通过 32K 基线，并逐档确认 64K、128K、200K 和 256K 的序列可运行。若目标长度的 needle、证据检索或多文档 QA 基线接近随机，应先做长序列继续训练或长上下文 SFT。未通过 probe 的长度不得靠修改门槛强行升级。
 
 用户提供的方案把继续预训练、长上下文 SFT 和 RL 分成连续阶段。这个划分合理。方案里的约 2B mid-training token 和约 0.5B SFT token 是另一类训练规模估算，不应直接转成 RL token 目标。RL 的成本应根据通过门禁的题目数、每题 rollout 数、响应长度和实测 tokens/s 估算。

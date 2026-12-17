@@ -1,0 +1,56 @@
+# Long-context agentic SFT export policy.
+# Input sources must be normalized to JSONL rows with a chat-format `messages`
+# array. The exporter preserves tool calls and tool results and filters by the
+# exact training tokenizer. It does not fetch sources or change their license.
+version: 1
+
+filters:
+  min_tokens: 8192
+  max_tokens: 204800
+  min_assistant_turns: 3
+  min_tool_calls: 1
+  max_assistant_turns: 20
+
+# Pilot targets for dataset composition. These are sampling goals, not measured
+# difficulty labels. The exporter reports actual coverage and retains source
+# difficulty labels when supplied.
+coverage_targets:
+  length_buckets:
+    8k-32k: 0.25
+    32k-64k: 0.30
+    64k-128k: 0.30
+    128k-200k: 0.15
+  trajectory_families:
+    tool_use: 0.65
+    mixed: 0.20
+    long_reasoning: 0.15
+  domains:
+    code_repo: 0.30
+    terminal: 0.25
+    api_tools: 0.25
+    long_reasoning: 0.20
+  difficulty:
+    easy: 0.30
+    medium: 0.50
+    hard: 0.20
+  turn_ranges:
+    easy: [3, 5]
+    medium: [6, 12]
+    hard: [13, 20]
+
+# Candidates for a license-reviewed source export. Toucan's repo states MIT,
+# while the HF dataset card/license and the normalized trajectory fields need
+# verification before use. Keep disabled until that review is recorded.
+sources:
+  toucan:
+    enabled: false
+    dataset_id: Agent-Ark/Toucan-1.5M
+    license_status: verify_dataset_card_and_redistribution_terms
+  apigen_mt:
+    enabled: false
+    dataset_id: Salesforce/APIGen-MT-5k
+    license_status: verify_dataset_card_and_redistribution_terms
+  funreason_mt:
+    enabled: false
+    dataset_id: Bingguang/FunReason-MT
+    license_status: verify_dataset_card_and_redistribution_terms

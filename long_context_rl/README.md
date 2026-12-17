@@ -2,6 +2,8 @@
 
 这个目录实现独立的 long-context RL 阶段，训练单轮长上下文检索和整合策略。它不包含工具调用、多轮执行或 long-agentic RL 逻辑。后者继续留在仓库中的 `long_horizon_agentic_rl/`。
 
+另外提供一个独立的长上下文 agentic SFT 数据筛选与导出脚本，见下文。它不会接入 RL launcher，也不会下载或重新分发第三方数据。
+
 ## 开始前
 
 本阶段假设已有一个上下文扩展 checkpoint，且训练与推理使用完全一致的 YaRN / RoPE 配置。RL 优化模型如何使用长上下文，不负责把短上下文模型扩展到 256K。先确认 checkpoint 配置、tokenizer 与 chat template，在 32K 做正确率和显存基线。若 64K 以上接近随机，先补长序列继续训练或长上下文 SFT。
@@ -177,3 +179,23 @@ bash -n long_context_rl/scripts/30_train_long_context.sh
 CPU 测试覆盖 reward、citation、source split、probe manifest 和 curriculum stage 到 checker 的接口。它们不验证真实 tokenizer 构建、Ascend 内核、vLLM 256K 支持、真实 rollout 质量、收敛或训练吞吐。200K 和 256K 是否值得训练必须在目标集群上实测。
 
 完整推荐、数据来源取舍、split 规则、许可提醒、reward 风险和升档门槛见 [`DATA_PLAN.md`](DATA_PLAN.md)。
+
+## 长上下文 agentic SFT 数据
+
+当前 RL 语料不含 agentic 长轨迹。需要把多轮工具调用和工具返回加入长上下文训练时，优先用于 SFT。SFT 能对 assistant 的工具调用及最终答复做 next-token imitation。CPT 可以继续训练原始轨迹文本，但没有明确的 user 任务和目标回答时，工具策略监督较弱。
+
+`scripts/build_agentic_sft.py` 接受已完成许可审查并标准化为 JSONL 的对话。每行需有 OpenAI chat 格式的 `messages` 数组，允许 `system`、`user`、`assistant`、`tool` 角色。assistant 的 `tool_calls` 以及后续工具返回会原样保留。默认至少 8K tokenizer tokens、3 条 assistant 消息，agentic 样本至少 1 次工具调用，最长 20 条 assistant 消息、200K tokens。脚本会拒绝超过上限的轨迹，不会截断一轮工具交互或用无关文本填充长度。
+
+数据覆盖规划应同时检查长度桶、轨迹家族和难度。初始目标为 easy/medium/hard 约 30/50/20%，工具使用、工具与长推理混合、长程推理一致性约 65/20/15%。3–5、6–12、13–20 条 assistant 消息仅是 Qwen3-4B 的轮数代理分层，不代表样本已通过模型能力校准。长程规划样本应保留逐步目标、观察、计划修订、失败恢复与最终完成；一致性样本应包含跨轮约束、状态更新或多阶段推理，并记录来源的验证信息。优先用目标 Qwen3-4B checkpoint 试跑，按通过率、格式正确率、工具调用合理性和人工抽样调整难度比例。超出 20 轮的原始轨迹可以留在源池，先用短子轨迹或独立 pilot 验证，再决定是否提高上限。
+
+```bash
+python scripts/build_agentic_sft.py \
+  --input /data/approved_agentic_trajectories.jsonl \
+  --output /data/qwen3_lc/agentic_sft/train.jsonl \
+  --tokenizer /models/Qwen3-4B-YaRN-256K \
+  --source toucan
+```
+
+输出为逐条保留 `messages` 的 JSONL，并附带 tokenizer 长度、轮数、工具调用数、轨迹家族、难度来源、source ID 和许可字段。输入可提供 `trajectory_family`（`tool_use`、`long_reasoning`、`mixed`）、`difficulty`（`easy`、`medium`、`hard`）、`planning_steps`、`recovery_steps`、`consistency_verified`、`constraint_count` 等审计字段。未提供难度时脚本按轮数给出明确标记为 proxy 的分层。相邻的 `.report.json` 记录输入与输出 hash、过滤数量、长度分桶和覆盖计数。此数据导出格式尚未绑定具体 CPT/SFT trainer。接入训练前要确认 trainer 正确 mask user/tool 输入，只对 assistant 目标计算 loss，并抽查工具调用序列化与 chat template。
+
+候选源包括 Toucan、APIGen-MT 和 FunReason-MT。Toucan 仓库描述支持其包含真实 MCP 工具轨迹，但目前工作区记录的 HF 数据卡许可尚未核实。APIGen-MT 与 FunReason-MT 的许可、工具返回覆盖率也需先核实。`configs/agentic_sft.yaml` 默认关闭这些来源，需先准备获准使用的标准化 JSONL，再运行导出。短轨迹可留给一般 agentic SFT，不应靠拼接无关长文伪造成长上下文轨迹。

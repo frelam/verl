@@ -31,6 +31,78 @@ def _load_module(path: Path, name: str):
 builder = _load_module(SCRIPTS / "20_build_long_context_data.py", "lc_builder_test")
 checker = _load_module(SCRIPTS / "21_check_long_context_data.py", "lc_checker_test")
 planner = _load_module(SCRIPTS / "22_plan_long_context_curriculum.py", "lc_planner_test")
+sft_builder = _load_module(SCRIPTS / "build_agentic_sft.py", "lc_agentic_sft_test")
+
+
+def test_agentic_sft_export_filters_and_preserves_tool_trajectory(tmp_path: Path) -> None:
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt):
+            assert tokenize is True
+            assert add_generation_prompt is False
+            return list(range(sum(len(str(message.get("content") or "")) for message in messages)))
+
+    messages = [
+        {"role": "user", "content": "x" * 100},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function"}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "observation"},
+        {"role": "assistant", "content": "done"},
+    ]
+    input_path = tmp_path / "source.jsonl"
+    input_path.write_text(
+        json.dumps({"id": "long-1", "messages": messages, "license": "MIT", "domain": "terminal"}) + "\n"
+        + json.dumps({"id": "bad-short", "messages": messages[:2]}) + "\n",
+        encoding="utf-8",
+    )
+    output_path = tmp_path / "out" / "train.jsonl"
+    report = sft_builder.build(
+        input_path, output_path, FakeTokenizer(), min_tokens=10, max_tokens=1000,
+        min_assistant_turns=2, min_tool_calls=1, max_assistant_turns=20,
+        source_name="fixture",
+    )
+    row = json.loads(output_path.read_text(encoding="utf-8").splitlines()[0])
+    assert row["messages"] == messages
+    assert row["messages"][1]["tool_calls"] == messages[1]["tool_calls"]
+    assert row["messages"][2]["content"] == "observation"
+    assert row["metadata"]["assistant_turns"] == 2
+    assert row["metadata"]["tool_calls"] == 1
+    assert report["counts"]["kept_rows"] == 1
+    assert report["counts"]["short_trajectory"] == 1
+    assert row["metadata"]["domain"] == "terminal"
+    assert report["coverage"]["domain/terminal"] == 1
+
+
+def test_agentic_sft_accepts_long_reasoning_family_without_tools(tmp_path: Path) -> None:
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt):
+            return list(range(sum(len(str(message.get("content") or "")) for message in messages)))
+
+    row = {
+        "id": "reasoning-1",
+        "trajectory_family": "long_reasoning",
+        "difficulty": "medium",
+        "planning_steps": 4,
+        "consistency_verified": True,
+        "messages": [
+            {"role": "user", "content": "x" * 80},
+            {"role": "assistant", "content": "step one"},
+            {"role": "user", "content": "continue"},
+            {"role": "assistant", "content": "step two"},
+            {"role": "assistant", "content": "final"},
+        ],
+    }
+    input_path = tmp_path / "reasoning.jsonl"
+    input_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    output_path = tmp_path / "reasoning_out.jsonl"
+    report = sft_builder.build(
+        input_path, output_path, FakeTokenizer(), min_tokens=10, max_tokens=1000,
+        min_assistant_turns=3, min_tool_calls=1, max_assistant_turns=20,
+        source_name="fixture",
+    )
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    assert report["counts"]["kept_rows"] == 1
+    assert saved["metadata"]["trajectory_family"] == "long_reasoning"
+    assert saved["metadata"]["difficulty"] == "medium"
+    assert saved["metadata"]["consistency_verified"] is True
 
 
 def test_partition_units_is_stable_and_disjoint() -> None:
