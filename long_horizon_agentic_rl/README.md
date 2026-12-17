@@ -184,6 +184,14 @@ fully async 相对 colocate 的差异（脚本已自动处理）：
 | tool parser 必须匹配 chat template | `<tool_call>` JSON → `hermes`；`<function=` XML → `qwen3_coder`。不匹配则解析不到工具调用、reward 全 0 |
 | reward 链路 | Task 返回 `TaskResult(reward/accuracy/finished)` → `score_from_runner_result` → sparse `rm_scores`；正式默认 `mask_unfinished_episode=False`，让 timeout 轨迹以低 reward 参与学习 |
 
+### 效率与行为惩罚
+
+`scripts/efficiency_reward.py` 在保留 verifier 分数的基础上实现 MiniMax M4 §6.2.3 的联合长度/轮数惩罚。自定义 DAPO reward manager 向 scorer 传入精确的 response token 数和 episode turn 数。惩罚按 task profile 的低分位数基线计算，并受 `C_max` 限幅。对于 `acc < 1` 的样本不施加效率惩罚，以保留二值任务的成功/失败顺序。
+
+profile 位于 `configs/efficiency_penalty.yaml`。默认关闭，需先用 pilot rollout 按任务族和难度校准 `q_length`、`L_norm`、`q_turns`、`N_norm`，再启用。代码会从 patch 改动行数映射到与数据构建一致的难度桶，可用 `task_name:bucket`（例如 `swe_rebench:50-200`）覆盖该任务的默认 profile。Terminal-Bench 没有 patch 时按 task profile 配置。惩罚系数与归一化尺度没有跨任务通用默认值，不应在未看 pilot 分布时直接打开。
+
+行为惩罚接口也接受 `TaskResult.extra_info` 中的 `duplicate_tool_calls`、`invalid_tool_calls`、`broad_search_actions` 和 `repeated_actions` 计数。当前内置任务并非都产出这些计数，缺失字段按 0 处理。因此要启用相应权重前，需在对应 harness/task 增加可验证的事件计数，避免从 assistant 文本猜测调用失败或搜索范围。
+
 ## 快速开始（S0 → S4）
 
 ```bash

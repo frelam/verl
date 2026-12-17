@@ -1,0 +1,34 @@
+# Calibrate each profile from pilot rollouts grouped by task family and difficulty.
+# q_length/q_turns are lower-quantile baselines. L_norm/N_norm are scale units.
+# Keep C_max below the verifier reward margin between successful and failed samples.
+enabled: false
+coefficient: 0.05
+gamma: 1.0
+C_max: 0.2
+tasks: {}
+
+# Example after calibration:
+# enabled: true
+# tasks:
+#   swe_rebench:
+#     q_length: 12000
+#     L_norm: 4000
+#     q_turns: 12
+#     N_norm: 4
+#     gamma: 1.0
+#     coefficient: 0.05
+#     C_max: 0.2
+#     behavior:
+#       duplicate_tool_calls: 0.01
+#       invalid_tool_calls: 0.02
+#       broad_search_actions: 0.01
+#       repeated_actions: 0.01
+#   swe_rebench:50-200:
+#     q_length: 18000
+#     L_norm: 6000
+#     q_turns: 20
+#     N_norm: 8
+#
+# The behavioral counters are read from TaskResult.extra_info by name. The
+# current built-in tasks do not all emit these counters, so absent values count
+# as zero. Add task/harness instrumentation before enabling weights for a signal.

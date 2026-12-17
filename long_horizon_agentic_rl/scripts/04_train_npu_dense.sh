@@ -351,9 +351,12 @@ ray job submit "${RAY_ARGS[@]}" \
     actor_rollout_ref.ref.megatron.pipeline_model_parallel_size="${train_pp}" \
     actor_rollout_ref.ref.megatron.context_parallel_size="${train_cp}" \
     actor_rollout_ref.ref.megatron.use_remove_padding=False \
-    reward.reward_manager.name=dapo \
-    reward.custom_reward_function.path=pkg://uni_agent.framework.task_runner \
-    reward.custom_reward_function.name=score_from_runner_result \
+    reward.reward_manager.name=EfficiencyDAPORewardManager \
+    reward.reward_manager.source=importlib \
+    ++reward.reward_manager.module.path="${INFRA_ROOT}/scripts/efficiency_reward.py" \
+    reward.custom_reward_function.path="${INFRA_ROOT}/scripts/efficiency_reward.py" \
+    reward.custom_reward_function.name=score_with_efficiency_penalty \
+    ++reward.custom_reward_function.reward_kwargs.efficiency_profile_path="${INFRA_ROOT}/configs/efficiency_penalty.yaml" \
     'trainer.logger=["console"]' \
     trainer.project_name="${PROJECT_NAME}" \
     trainer.experiment_name="${EXP_NAME}" \
