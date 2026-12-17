@@ -33,11 +33,16 @@ class SingleTurnAgentLoop(AgentLoopBase):
         super().__init__(*args, **kwargs)
         self.prompt_length = self.rollout_config.prompt_length
         self.response_length = self.rollout_config.response_length
+        self._val_response_length = int(
+            getattr(getattr(self.rollout_config, "val_kwargs", None), "response_length", 0) or 0
+        )
 
     @rollout_trace_op
     async def run(self, sampling_params: dict[str, Any], priority: int = 0, **kwargs) -> AgentLoopOutput:
         # priority may arrive as np.int64 from non_tensor_batch; normalize to Python int.
         priority = int(priority)
+        if getattr(self, "_validate", False) and self._val_response_length > 0:
+            self.response_length = self._val_response_length
         messages = list(kwargs["raw_prompt"])
 
         # 1. extract multimodal inputs from messages
@@ -62,6 +67,11 @@ class SingleTurnAgentLoop(AgentLoopBase):
 
         # 3. generate sequences
         metrics = {}
+        if getattr(self, "_validate", False) and self._val_response_length > 0:
+            sampling_params = {
+                **sampling_params,
+                "max_tokens": max(1, self.response_length - len(prompt_ids)),
+            }
         with simple_timer("generate_sequences", metrics):
             request_id = f"det-{priority}" if getattr(self.rollout_config, "full_determinism", False) else uuid4().hex
             output: TokenOutput = await self.server_manager.generate(

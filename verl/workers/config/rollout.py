@@ -42,6 +42,9 @@ class SamplingConfig(BaseConfig):
     top_p: float = 1.0
     do_sample: bool = True
     n: int = 1
+    # Validation-only response length cap. 0 means "use rollout.response_length".
+    # Lets val decode longer answers (e.g. 32k) without widening the training batch tensors.
+    response_length: int = 0
 
 
 @dataclass

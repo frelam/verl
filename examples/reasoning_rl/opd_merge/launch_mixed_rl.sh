@@ -43,12 +43,27 @@ SAVE_FREQ=${SAVE_FREQ:-10}
 TEST_FREQ=${TEST_FREQ:--1}
 VAL_BEFORE_TRAIN=${VAL_BEFORE_TRAIN:-False}
 VAL_TOP_K=${VAL_TOP_K:--1}
+ROLLOUT_TEMPERATURE=${ROLLOUT_TEMPERATURE:-1.0}
+ROLLOUT_TOP_P=${ROLLOUT_TOP_P:-1.0}
+ROLLOUT_TOP_K=${ROLLOUT_TOP_K:--1}
 VAL_N=${VAL_N:-1}
 VAL_DUMP_DIR=${VAL_DUMP_DIR:-}
 LOG_VAL_GENERATIONS=${LOG_VAL_GENERATIONS:-0}
 TOTAL_EPOCHS=${TOTAL_EPOCHS:-1}
 TOTAL_STEPS=${TOTAL_STEPS:-}
 RESUME_MODE=${RESUME_MODE:-disable}
+# Train/infer consistency knobs (vllm-ascend batch invariance; see vllm_ascend docs feature_guide/
+# batch_invariance.md). BATCH_INVARIANT=1 turns on rl_config + PIECEWISE cudagraph; the AscendC
+# batch_invariant_ops package is already installed in this environment.
+if [ "${BATCH_INVARIANT:-0}" = "1" ]; then
+    BI_BOOL=true
+    CUDAGRAPH_MODE=${CUDAGRAPH_MODE:-PIECEWISE}
+else
+    BI_BOOL=false
+    CUDAGRAPH_MODE=${CUDAGRAPH_MODE:-FULL_AND_PIECEWISE}
+fi
+ENABLE_PREFIX_CACHING=${ENABLE_PREFIX_CACHING:-True}
+ENABLE_CHUNKED_PREFILL=${ENABLE_CHUNKED_PREFILL:-True}
 
 # 256 prompts x n=32 = 8192 trajectories/step (2 updates of 128 prompts x 32 = 4096
 # samples each). 7848 mixed rows -> 31 steps per epoch.
@@ -60,9 +75,14 @@ rollout_n=${ROLLOUT_N:-32}
 actor_lr=${ACTOR_LR:-5e-6}
 ulysses_sp=${ULYSSES_SP:-1}
 weight_decay=${WEIGHT_DECAY:-0.01}
+optim_betas=${OPTIM_BETAS:-[0.9,0.999]}
 max_prompt_length=${MAX_PROMPT_LENGTH:-8192}
 max_response_length=${MAX_RESPONSE_LENGTH:-12288}
 max_seq_len=$((max_prompt_length + max_response_length))
+val_resp_len=${VAL_RESPONSE_LENGTH:-0}
+# vLLM engine context: training uses prompt+response, but validation may decode a longer
+# response (VAL_RESPONSE_LENGTH, e.g. 32768) so give the engine the larger window.
+rollout_seq_len=$(( max_prompt_length + val_resp_len > max_seq_len ? max_prompt_length + val_resp_len : max_seq_len ))
 # ppo/infer budgets are PER-GPU: verl multiplies them by ulysses_sequence_parallel_size
 # internally (engine/utils.py: max_token_len = max_token_len_per_gpu * sp_size), so under
 # SP=4 the per-gpu value is the full sequence length / 4 (plus headroom for multi-turn rows).
@@ -79,10 +99,6 @@ nccl_timeout=${NCCL_TIMEOUT:-7200}
 # on the last mini-batch of each step). Needed because this checkpoint stores no optimizer
 # state, so every resume re-initialises Adam's moments.
 lr_warmup_steps=${LR_WARMUP_STEPS:-0}
-# 1-indexed warmup: the first update of a fresh optimizer would otherwise run at lr=0, which
-# wastes a 512-prompt batch. Matches the original stage8 patch, which hard-coded this in
-# get_constant_schedule_with_warmup; it is now driven by optim.zero_indexed_step.
-zero_indexed_step=${ZERO_INDEXED_STEP:-false}
 
 SMOKE=${SMOKE:-0}
 if [ "$SMOKE" = "1" ]; then
@@ -143,6 +159,18 @@ TRAINER=(
     trainer.default_local_dir="$OUTPUT_DIR"
     trainer.resume_mode=${RESUME_MODE}
     +ray_kwargs.ray_init.address=auto
+    # Worker-visible reward env (Ray workers inherit the cluster's env unless put in runtime_env;
+    # the shared cluster was started days ago with stale values 0.5/0.15).
+    +ray_kwargs.ray_init.runtime_env.env_vars.VERL_LOOP_PENALTY=${VERL_LOOP_PENALTY:-0.25}
+    +ray_kwargs.ray_init.runtime_env.env_vars.VERL_LOOP_PENALTY_CORRECT=${VERL_LOOP_PENALTY_CORRECT:-0.08}
+    +ray_kwargs.ray_init.runtime_env.env_vars.VERL_LOOP_PENALTY_LONG=${VERL_LOOP_PENALTY_LONG:-0.08}
+    +ray_kwargs.ray_init.runtime_env.env_vars.VERL_LOOP_SHORT_CHARS=${VERL_LOOP_SHORT_CHARS:-10000}
+    # Group-relative length penalty is applied in trainer_base._compute_advantage, which runs inside
+    # the TaskRunnerV1 Ray actor (not the driver), so its env must be forwarded via runtime_env too.
+    +ray_kwargs.ray_init.runtime_env.env_vars.VERL_GROUP_LEN_PENALTY=${VERL_GROUP_LEN_PENALTY:-0}
+    +ray_kwargs.ray_init.runtime_env.env_vars.VERL_GROUP_LEN_PENALTY_RHO=${VERL_GROUP_LEN_PENALTY_RHO:-0.25}
+    +ray_kwargs.ray_init.runtime_env.env_vars.VERL_GROUP_LEN_PENALTY_COEF=${VERL_GROUP_LEN_PENALTY_COEF:-0.18}
+    +ray_kwargs.ray_init.runtime_env.env_vars.VERL_GROUP_LEN_PENALTY_MAX=${VERL_GROUP_LEN_PENALTY_MAX:-0.3}
 )
 if [ -n "$TOTAL_STEPS" ]; then TRAINER+=("trainer.total_training_steps=${TOTAL_STEPS}"); fi
 # DAPO group filtering: drop prompt groups whose 16 rollouts all score the same (zero variance ->
@@ -155,13 +183,42 @@ if [ "${FILTER_GROUPS:-0}" = "1" ]; then
         "++algorithm.filter_groups.max_inflight_gen_batches=${FILTER_GROUPS_INFLIGHT:-2}"
     )
 fi
+# Bounded-refill sampler: caps how many zero-variance groups may be evicted (and refilled) per step,
+# because an unbounded refill blew the TransferQueue storage up in this build.
+if [ "${BOUNDED_FILTER:-0}" = "1" ]; then
+    TRAINER+=(
+        "++trainer.v1.sampler.custom_sampler.path=${ROOT}/opd_merge/bounded_filter_sampler.py"
+        "++trainer.v1.sampler.custom_sampler.name=BoundedFilterReplayBuffer"
+        "++trainer.v1.sampler.sampler_kwargs.filter_groups_metric=${FILTER_GROUPS_METRIC:-score}"
+        "++trainer.v1.sampler.sampler_kwargs.train_batch_size=${TRAIN_BATCH_SIZE:-256}"
+        "++trainer.v1.sampler.sampler_kwargs.max_inflight_gen_batches=${FILTER_GROUPS_INFLIGHT:-1}"
+        "++trainer.v1.sampler.sampler_kwargs.refill_frac=${DAPO_REFILL_FRAC:-0.25}"
+    )
+fi
 if [ -n "$VAL_DUMP_DIR" ]; then TRAINER+=("+trainer.validation_data_dir=${VAL_DUMP_DIR}"); fi
+# Checkpoint contents. SAVE_OPTIMIZER=1 adds the Adam states (each ckpt grows from ~17 GB to
+# ~60 GB: fp32 master weights + exp_avg + exp_avg_sq), so that a restart resumes the optimizer
+# instead of re-initialising its moments.
+if [ "${SAVE_OPTIMIZER:-0}" = "1" ]; then
+    save_contents='["model","optimizer","extra"]'
+else
+    save_contents='["model","extra"]'
+fi
 if [ "$RESUME_MODE" = "resume_path" ]; then
     [ -n "${RESUME_FROM_PATH:-}" ] || { echo "ERROR: RESUME_MODE=resume_path needs RESUME_FROM_PATH" >&2; exit 1; }
     TRAINER+=("trainer.resume_from_path=${RESUME_FROM_PATH}")
-    # our checkpoints store model+extra only (no optimizer state), so a resume must
-    # ask for the model only; the default load_contents expects optimizer shards.
-    TRAINER+=("++actor_rollout_ref.actor.checkpoint.load_contents=[\"model\"]")
+    # load exactly what the checkpoint has: older ckpts carry no optimizer shards, so asking for
+    # them would abort with FileNotFoundError on optim_world_size_N_rank_0.pt.
+    # LOAD_OPTIMIZER=0 forces a fresh optimizer state even when optim shards exist.
+    if [ "${LOAD_OPTIMIZER:-1}" = "0" ]; then
+        load_contents='["model"]'
+    elif ls "${RESUME_FROM_PATH}"/actor/optim_world_size_*_rank_0.pt >/dev/null 2>&1; then
+        load_contents='["model","optimizer"]'
+    else
+        load_contents='["model"]'
+    fi
+    echo "[launch] resume=$RESUME_FROM_PATH load_contents=$load_contents save_contents=$save_contents"
+    TRAINER+=("++actor_rollout_ref.actor.checkpoint.load_contents=${load_contents}")
 fi
 
 # PYTHONUNBUFFERED: stdout goes through `tee`, so without it the per-step metrics
@@ -185,8 +242,8 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.strategy=fsdp2 \
     actor_rollout_ref.actor.optim.lr=${actor_lr} \
     actor_rollout_ref.actor.optim.lr_warmup_steps=${lr_warmup_steps} \
-    actor_rollout_ref.actor.optim.zero_indexed_step=${zero_indexed_step} \
     actor_rollout_ref.actor.optim.weight_decay=${weight_decay} \
+    actor_rollout_ref.actor.optim.betas="${optim_betas}" \
     actor_rollout_ref.actor.ppo_mini_batch_size=${ppo_mini_batch_size} \
     actor_rollout_ref.actor.ppo_epochs=1 \
     actor_rollout_ref.actor.use_dynamic_bsz=True \
@@ -195,13 +252,14 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.entropy_coeff=0 \
     actor_rollout_ref.actor.clip_ratio_low=${clip_low} \
     actor_rollout_ref.actor.clip_ratio_high=${clip_high} \
+    actor_rollout_ref.actor.policy_loss.loss_mode=${POLICY_LOSS_MODE:-vanilla} \
     actor_rollout_ref.actor.loss_agg_mode=${loss_agg} \
     actor_rollout_ref.actor.calculate_entropy=False \
     actor_rollout_ref.actor.use_torch_compile=False \
     actor_rollout_ref.actor.fsdp_config.use_torch_compile=False \
     actor_rollout_ref.actor.fsdp_config.forward_prefetch=True \
     actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=${ulysses_sp} \
-    actor_rollout_ref.actor.checkpoint.save_contents='["model","extra"]' \
+    actor_rollout_ref.actor.checkpoint.save_contents=${save_contents} \
     actor_rollout_ref.nccl_timeout=${nccl_timeout} \
     actor_rollout_ref.rollout.name=vllm \
     actor_rollout_ref.rollout.mode=async \
@@ -209,10 +267,16 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.gpu_memory_utilization=${rollout_gpu_mem} \
     +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=0 \
     actor_rollout_ref.rollout.n=${rollout_n} \
-    actor_rollout_ref.rollout.temperature=1.0 \
-    actor_rollout_ref.rollout.top_k=-1 \
-    actor_rollout_ref.rollout.top_p=1.0 \
-    actor_rollout_ref.rollout.max_model_len=${max_seq_len} \
+    actor_rollout_ref.rollout.temperature=${ROLLOUT_TEMPERATURE} \
+    actor_rollout_ref.rollout.top_k=${ROLLOUT_TOP_K} \
+    actor_rollout_ref.rollout.top_p=${ROLLOUT_TOP_P} \
+    actor_rollout_ref.rollout.logprobs_mode=${LOGPROBS_MODE:-raw_logprobs} \
+    actor_rollout_ref.rollout.enable_prefix_caching=${ENABLE_PREFIX_CACHING} \
+    actor_rollout_ref.rollout.enable_chunked_prefill=${ENABLE_CHUNKED_PREFILL} \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode=${CUDAGRAPH_MODE} \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.enabled=${BI_BOOL} \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.enable_batch_invariant=${BI_BOOL} \
+    actor_rollout_ref.rollout.max_model_len=${rollout_seq_len} \
     actor_rollout_ref.rollout.max_num_batched_tokens=${rollout_max_batched} \
     actor_rollout_ref.rollout.max_num_seqs=${rollout_max_seqs} \
     actor_rollout_ref.rollout.enforce_eager=False \
@@ -234,6 +298,7 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.val_kwargs.top_k=${VAL_TOP_K} \
     actor_rollout_ref.rollout.val_kwargs.do_sample=True \
     actor_rollout_ref.rollout.val_kwargs.n=${VAL_N} \
+    +actor_rollout_ref.rollout.val_kwargs.response_length=${VAL_RESPONSE_LENGTH:-0} \
     "${REWARD[@]}" \
     "${TRAINER[@]}" \
     "$@" 2>&1 | tee -a "$ROOT/logs/${RUN_NAME}.log"

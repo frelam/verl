@@ -714,9 +714,13 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         )
         print(f"[FullyAsyncRollouter] Setting global_steps to {self.global_steps}")
 
-        # Load dataloader state
+        # Load dataloader state. Cross-stage resumes change the train file, so a
+        # state dict from the previous stage points into a different dataset
+        # (SKIP_DATALOADER_RESUME=1 keeps the fresh iterator).
         dataloader_local_path = os.path.join(global_step_folder, "data.pt")
-        if os.path.exists(dataloader_local_path):
+        if os.environ.get("SKIP_DATALOADER_RESUME", "0") == "1":
+            print("[FullyAsyncRollouter] SKIP_DATALOADER_RESUME=1: fresh dataloader (cross-stage resume)")
+        elif os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
             self.train_dataloader.load_state_dict(dataloader_state_dict)
             print(f"[FullyAsyncRollouter] Loaded dataloader state from {dataloader_local_path}")

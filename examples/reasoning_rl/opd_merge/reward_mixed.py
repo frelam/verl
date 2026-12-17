@@ -12,6 +12,7 @@ them and never overrides it.
 use_task_rewards=False in the OPD config: this reward never enters the loss.
 """
 import os
+import json
 import sys
 
 _REWARD_DIR = "/opt/huawei/dataset/lhy/reasoning_RL/verl/examples/reasoning_rl/reward"
@@ -48,6 +49,32 @@ def _with_aux(payload, solution_str):
     return out
 
 
+def _append_score_log(extra_info, payload):
+    """Append one JSONL line per training sample: {task_id, score}.
+
+    Data filtering needs per-prompt pass rates, and those are expensive to measure offline
+    (73k prompts x n samples). The rollouts already produce them, so every scored train row is
+    appended here and the dataset can be filtered from what the run has actually seen.
+    The path defaults to rft/rollout_scores.jsonl because the reward runs inside Ray actors, which
+    do NOT inherit the driver's environment — an env-only path was silently absent in the workers.
+    O_APPEND keeps each ~60-byte line atomic across the 16 worker processes; RFT_SCORE_LOG=off
+    disables it.
+    """
+    path = os.getenv("RFT_SCORE_LOG", "/opt/huawei/dataset/lhy/reasoning_RL/rft/rollout_scores.jsonl")
+    if not path or path == "off":
+        return
+    try:
+        rec = {"task_id": (extra_info or {}).get("task_id", ""),
+               "score": float(payload.get("score", 0.0))}
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
+        try:
+            os.write(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode())
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001 — never break scoring for bookkeeping
+        pass
+
+
 def compute_score(data_source=None, solution_str=None, ground_truth=None, extra_info=None, **kwargs):
     # Capability benchmarks are graded here, not by the training reward: they use formats the
     # training graders do not support (HumanEval's call-based check(), BFCL's call string).
@@ -75,6 +102,10 @@ def compute_score(data_source=None, solution_str=None, ground_truth=None, extra_
             extra_info,
             **kwargs,
         )
-        return _with_aux(res, solution_str)
+        out = _with_aux(res, solution_str)
+        # Training rows only (validation uses reason_aime24/...): per-prompt pass rates for filtering.
+        if ds == "reason":
+            _append_score_log(extra_info, out)
+        return out
     except Exception:  # noqa: BLE001 — mirror the manager's score-0-on-error policy
         return _with_aux({"score": 0.0}, solution_str)

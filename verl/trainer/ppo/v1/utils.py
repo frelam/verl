@@ -145,6 +145,71 @@ class MetricsAggregator:
         self.step_count = 0
 
 
+def apply_group_relative_length_penalty(
+    data: DataProto,
+    *,
+    rho: float = 0.25,
+    coef: float = 0.18,
+    max_penalty: float = 0.3,
+    min_group_size: int = 2,
+) -> tuple[DataProto, dict[str, float]]:
+    """Group-relative over-length penalty, Eq. (29) of the MiniMax-M4 report (Sec 6.2.3).
+
+    ``r_eff = -min(C_max, coef * [len - q_rho(len)]_+ / q_rho(len))`` per prompt group
+    (``uid``), applied to the scalar response reward before the GRPO group baseline is
+    subtracted.  Subtracting a *within-group* lower-quantile baseline keeps a penalty
+    difference between the long trajectories of a heavy-tailed group; an absolute
+    per-source target lets every long trajectory hit the cap and get the same penalty.
+
+    The reward tensor is the last-token one-hot ``token_level_scores``, so the penalty is
+    subtracted at each row's last valid token.  Positive rows are floored at 0 (so a
+    successful trajectory can never rank below a failed one, Eq. 31), while failed rows
+    are pushed below zero according to their excess length.
+    """
+    mask = data.batch["response_mask"].float()
+    lengths = mask.sum(dim=-1).float()
+    scores = data.batch["token_level_scores"].sum(dim=-1).float()
+    uids = data.non_tensor_batch["uid"]
+
+    groups: dict[str, list[int]] = defaultdict(list)
+    for i, u in enumerate(uids):
+        groups[str(u)].append(i)
+
+    pen = torch.zeros_like(scores)
+    qs = []
+    for idxs in groups.values():
+        if len(idxs) < min_group_size:
+            continue
+        gi = torch.tensor(idxs, device=scores.device, dtype=torch.long)
+        g_len = lengths[gi]
+        q = torch.quantile(g_len, rho)
+        qs.append(float(q))
+        excess = (g_len - q).clamp(min=0.0)
+        p = (coef * excess / q.clamp(min=1.0)).clamp(max=max_penalty)
+        pen[gi] = p
+
+    # ordering preservation: never let a positive row fall below 0; failed rows take the
+    # full penalty (negative shaped reward, still ordered below every positive row)
+    s = scores
+    pen = torch.where(s > 0, torch.minimum(pen, s), pen)
+    shaped = s - pen
+    new_tls = torch.zeros_like(data.batch["token_level_scores"])
+    last_idx = (mask.sum(dim=-1).long() - 1).clamp(min=0)
+    rows = torch.arange(len(scores), device=scores.device)
+    new_tls[rows, last_idx] = shaped
+    data.batch["token_level_scores"] = new_tls
+
+    metrics = {
+        "group_len_pen/mean": float(pen.mean().item()),
+        "group_len_pen/max": float(pen.max().item()),
+        "group_len_pen/frac_positive": float((pen > 0).float().mean().item()),
+        "group_len_pen/frac_capped": float(((pen >= max_penalty - 1e-9) & (pen > 0)).float().mean().item()),
+    }
+    if qs:
+        metrics["group_len_pen/q_mean"] = float(sum(qs) / len(qs))
+    return data, metrics
+
+
 def compute_advantage_for_multi_trajectories(
     data: DataProto,
     batch_keys: list[str],

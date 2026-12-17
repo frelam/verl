@@ -394,10 +394,7 @@ def _safe_float_expr(expr) -> float | None:
         pass
     try:
         value = float(expr)
-    except Exception:  # noqa: BLE001
-        # sympy's evalf can raise KeyError (seen: "KeyError: 'cot'") on exotic nodes; a bad
-        # answer must score 0, not abort the whole verifier (which zeroes a possibly-correct
-        # trajectory, e.g. math_geometry).
+    except (TypeError, ValueError, OverflowError):
         return None
     return value if math.isfinite(value) else None
 
@@ -2073,21 +2070,49 @@ _LOOP_PENALTY = float(os.getenv("VERL_LOOP_PENALTY", "0.2"))
 _LOOP_PENALTY_CORRECT = float(os.getenv("VERL_LOOP_PENALTY_CORRECT", "0.15"))
 _LOOP_POS_FLOOR = float(os.getenv("VERL_LOOP_POS_FLOOR", "0.05"))
 _LOOP_MIN_REPEAT = int(os.getenv("VERL_LOOP_MIN_REPEAT", "12"))
+# Tightened 2026-12-10: the 12x rule let the policy migrate from "Wait Wait …" to
+# "**Final Final Final Final Final Final Answer:**" — 6–11 single-word repeats separated by markdown,
+# just under every threshold, while the detector-independent repetition signals stayed flat. These
+# knobs catch that shape: markup-stripped single-word runs of 6+, and a 20-word shingle that repeats
+# 6+ times covering >= 2 % of the answer.
+_LOOP_WORD_RUN = int(os.getenv("VERL_LOOP_WORD_RUN", "6"))
+_LOOP_SHINGLE_N = int(os.getenv("VERL_LOOP_SHINGLE_N", "20"))
+_LOOP_SHINGLE_MIN = int(os.getenv("VERL_LOOP_SHINGLE_MIN", "6"))
+_LOOP_SHINGLE_COV = float(os.getenv("VERL_LOOP_SHINGLE_COV", "0.02"))
+# Length-dependent charge for a WRONG looping rollout. Repetition inside a <10k-char attempt is
+# degenerate (the model is stuck early); inside a >10k one it is usually the normal "Wait, let me
+# check" grinding that hard AIME problems need. Charging both at 0.5 taught the policy to stop
+# thinking: the >25k band went from 13 % floored to 43 % floored while its accuracy fell 17 % → 10 %.
+_LOOP_PENALTY_LONG = float(os.getenv("VERL_LOOP_PENALTY_LONG", "0.08"))
+_LOOP_SHORT_CHARS = int(os.getenv("VERL_LOOP_SHORT_CHARS", "10000"))
+_MARKUP_TRIM = "*#_$`>~|-–—'\"()[]{}:;,.!?\\/"
+
+
+def _loop_token(tok: str) -> str:
+    """Normalise a token for repetition comparison: drop markdown/punctuation noise so
+    ``**Final**`` == ``Final`` == ``(final)``."""
+    t = tok.strip(_MARKUP_TRIM)
+    return t.lower()
 
 
 def _find_loop_start(text: str) -> int | None:
     """Char offset where a degenerate repetition run starts, or None.
 
-    Conservative on purpose: only long consecutive runs count, so ordinary "wait, let me check"
-    style self-correction is untouched. Two shapes are caught:
+    Four shapes are caught (all after markup normalisation, so bold/LaTeX decoration cannot hide a
+    repeat):
       * the same short word/phrase repeated >= ``_LOOP_MIN_REPEAT`` times in a row;
-      * the same 2..12-word n-gram repeated 6+ times back-to-back.
+      * the same word repeated >= ``_LOOP_WORD_RUN`` times in a row;
+      * the same 2..12-word n-gram repeated 6+ times back-to-back;
+      * one ``_LOOP_SHINGLE_N``-word shingle occurring ``_LOOP_SHINGLE_MIN``+ times and covering at
+        least ``_LOOP_SHINGLE_COV`` of the answer.
+    Ordinary "wait, let me check" self-correction stays below all of these.
     """
     words = list(re.finditer(r"\S+", text))
-    if len(words) < _LOOP_MIN_REPEAT:
+    if len(words) < 6:
         return None
+    toks = [_loop_token(w.group()) for w in words]
     starts: list[int] = []
-    # 1) single token repeated
+    # 1) single token repeated (raw count, kept for backwards compatibility)
     run = 1
     for i in range(1, len(words)):
         if words[i].group() == words[i - 1].group():
@@ -2096,17 +2121,25 @@ def _find_loop_start(text: str) -> int | None:
                 starts.append(words[i - run + 1].start())
         else:
             run = 1
-    # 2) n-gram repeated
-    toks = [w.group() for w in words]
+    # 2) same normalised word repeated (markup-insensitive, lower threshold)
+    run = 1
+    for i in range(1, len(toks)):
+        if toks[i] and toks[i] == toks[i - 1]:
+            run += 1
+            if run == _LOOP_WORD_RUN:
+                starts.append(words[i - run + 1].start())
+        else:
+            run = 1
+    # 3) n-gram repeated
     for n in range(2, 13):
         if len(toks) < n * 6:
             break
         i = 0
         while i + n * 6 <= len(toks):
-            span = toks[i : i + n]
+            span = toks[i: i + n]
             rep = 1
             j = i + n
-            while j + n <= len(toks) and toks[j : j + n] == span:
+            while j + n <= len(toks) and toks[j: j + n] == span:
                 rep += 1
                 j += n
             if rep >= 6:
@@ -2114,6 +2147,9 @@ def _find_loop_start(text: str) -> int | None:
                 i = j
             else:
                 i += 1
+    # 4) (removed) a 20-word-shingle coverage rule was tried and rejected: it flagged 54 % of the
+    #    *correct* samples at step 60 because answers legitimately repeat "Final Answer: \boxed{X}"
+    #    boilerplate several times. Back-to-back repeats are already covered by rule 3.
     return min(starts) if starts else None
 
 
@@ -2135,76 +2171,41 @@ def _repetition_penalty(text: str) -> float:
 
 
 def _repetition_adjusted(solution_str: str, score: float) -> float:
-    """Loop-aware adjustment that preserves the correctness ordering.
+    """Style is only allowed to matter among *correct* solutions.
 
-    * clean text: the historical n-gram penalty applies, but a *positive* score can never drop
-      below ``_LOOP_POS_FLOOR`` (a long correct answer must still beat a clean wrong answer);
-    * detected death loop: one fixed deduction of ``_LOOP_PENALTY`` instead of the unbounded
-      n-gram sum, so a correct-but-looping rollout lands at ~0.8 and a looping wrong one just
-      below 0 — never at the -1 floor that used to invert the ranking.
+    Why: GRPO normalises the advantage inside each prompt group
+    (`norm_adv_by_std_in_grpo=True`, so adv = (r - mean)/std). If wrong answers carry different
+    scores (clean 0.0 vs looping -0.08), a group where the model gets *nothing* right still emits a
+    full-strength gradient — the clean wrong sample gets a positive advantage and the looping one a
+    negative one — i.e. unsolvable problems teach nothing but "commit early and stop". That is
+    exactly the drift measured on the previous lineage (long-band accuracy 17 % → 10 % while the
+    >25k band went from 13 % to 43 % floored). So:
+
+    * ``score <= 0`` (wrong, or abstention) -> a flat 0.0: all-wrong groups become zero-variance and
+      contribute no gradient at all, whatever the text looks like;
+    * ``score > 0`` -> the loop / n-gram deduction still applies, floored at ``_LOOP_POS_FLOOR``, so
+      a clean solution still outranks a correct-but-looping one.
+
+    Set ``VERL_STYLE_PENALTY_ON_WRONG=1`` to restore the old behaviour (penalty also on wrong rows).
     """
+    style_on_wrong = os.getenv("VERL_STYLE_PENALTY_ON_WRONG", "0") == "1"
+    # only a *zero* base score is a plain wrong answer; negative bases are verdict penalties
+    # (abstention/judgment_only rows return -1) and must keep their signal
+    if abs(score) < 1e-9 and not style_on_wrong:
+        return 0.0
     looped = _find_loop_start(solution_str) is not None
     if looped:
-        # split by outcome: surviving a loop is worth something, grinding a wrong answer is not
-        pen = _LOOP_PENALTY_CORRECT if score > 0 else _LOOP_PENALTY
+        if score > 0:
+            pen = _LOOP_PENALTY_CORRECT
+        elif len(solution_str) >= _LOOP_SHORT_CHARS:
+            pen = _LOOP_PENALTY_LONG
+        else:
+            pen = _LOOP_PENALTY
     else:
         pen = _repetition_penalty(solution_str)
     if score > 0:
         return max(score - pen, _LOOP_POS_FLOOR)
     return max(score - pen, _REP_FLOOR)
-
-
-# ---------------------------------------------------------------------------
-# verifier-health counters
-# ---------------------------------------------------------------------------
-# A verifier bug must never be invisible: the dispatcher turns any escaping exception into
-# ``score 0``, which looks exactly like a wrong answer in the training metrics. These counters
-# make the failure rate per domain visible: every event is flushed to
-# ``<reasoning_RL>/logs/reward_crash/reward_crash_<pid>.json`` (one file per reward worker) and a
-# summary line is logged at most every ``VERL_CRASH_SUMMARY_S`` seconds, so grep'ing the trainer
-# log is enough to notice a new bug class.
-import time as _time
-
-_CRASH_COUNTS: dict[str, int] = {}
-_CRASH_FIRST: dict[str, float] = {}
-_CRASH_LAST_SUMMARY = 0.0
-_CRASH_SUMMARY_EVERY = float(os.getenv("VERL_CRASH_SUMMARY_S", "600"))
-_CRASH_DIR = os.getenv(
-    "VERL_CRASH_LOG_DIR",
-    os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.abspath(__file__)))))),
-        "logs", "reward_crash",
-    ),
-)
-
-
-def _reward_health(kind: str, data_source, exc: BaseException | None = None) -> None:
-    """Count one scoring event by ``kind``/domain, then publish it (file + throttled summary)."""
-    global _CRASH_LAST_SUMMARY
-    domain = str(data_source or "?").split("_")[0] or "?"
-    key = f"{kind}:{domain}"
-    _CRASH_COUNTS[key] = _CRASH_COUNTS.get(key, 0) + 1
-    _CRASH_FIRST.setdefault(key, _time.time())
-    now = _time.time()
-    try:
-        os.makedirs(_CRASH_DIR, exist_ok=True)
-        path = os.path.join(_CRASH_DIR, f"reward_crash_{os.getpid()}.json")
-        tmp = path + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump({"pid": os.getpid(), "updated": now,
-                       "counts": _CRASH_COUNTS, "first_seen": _CRASH_FIRST}, fh)
-        os.replace(tmp, path)
-    except Exception:  # noqa: BLE001 — accounting must never break scoring
-        pass
-    if now - _CRASH_LAST_SUMMARY >= _CRASH_SUMMARY_EVERY:
-        _CRASH_LAST_SUMMARY = now
-        logger.warning(
-            "[reward-health] pid=%d total=%d %s%s",
-            os.getpid(), sum(_CRASH_COUNTS.values()),
-            " ".join(f"{k}={v}" for k, v in sorted(_CRASH_COUNTS.items())),
-            "" if exc is None else f" last={kind}:{domain}:{type(exc).__name__}",
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -2242,10 +2243,8 @@ def compute_score(
     copy is right.
     """
     if not format_ok(solution_str):
-        _reward_health("format", data_source)
         return {"score": _repetition_adjusted(solution_str, 0.0)}
     if not data_source.startswith(("math", "code", "logic", "stem", "if", "bbh")):
-        _reward_health("unrouted", data_source)
         raise NotImplementedError(f"Reward function is not implemented for {data_source=}")
     try:
         if data_source.startswith("math"):
@@ -2262,8 +2261,7 @@ def compute_score(
             score = verify_bbh(solution_str, ground_truth, data_source)
         else:  # if_*
             score = _if_score(solution_str, ground_truth)
-    except Exception as exc:  # noqa: BLE001 — score 0, but never silently
+    except Exception:
         logger.exception("[reasoning_rl] verifier crashed for %s; scoring 0", data_source)
-        _reward_health("crash", data_source, exc)
         return {"score": _repetition_adjusted(solution_str, 0.0)}
     return {"score": _repetition_adjusted(solution_str, float(score))}

@@ -704,6 +704,10 @@ class AgentLoopWorker:
                 data_config=DictConfigWrap(self.config.data),
                 tools=ToolListWrap(self.tools),
             )
+            # Tell the loop whether this call is validation (used by custom loops to
+            # pick the validation-only response budget); attribute avoids polluting
+            # the per-sample kwargs that end up in the stored trajectory fields.
+            agent_loop._validate = trajectory["validate"]
             output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
             return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
 
@@ -763,30 +767,38 @@ class AgentLoopWorker:
         #   e.g., [0,0,0,0,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,0,0,0,0]
 
         # TODO(wuxibin): remove padding and use tensordict.
+        prompt_length = self.rollout_config.prompt_length
+        response_length = self.rollout_config.response_length
+        if validate:
+            # Validation may decode a longer response than training (val_kwargs.response_length).
+            response_length = max(
+                response_length,
+                int(getattr(getattr(self.rollout_config, "val_kwargs", None), "response_length", 0) or 0),
+            )
         prompt_output = self._pad_token_ids(
             output.prompt_ids,
-            max_length=self.rollout_config.prompt_length,
+            max_length=prompt_length,
             padding_side="left",
             return_attention_mask=True,
         )
 
         response_output = self._pad_token_ids(
             output.response_ids,
-            max_length=self.rollout_config.response_length,
+            max_length=response_length,
             padding_side="right",
             return_attention_mask=True,
         )
 
         response_mask_output = self._pad_token_ids(
             output.response_mask,
-            max_length=self.rollout_config.response_length,
+            max_length=response_length,
             padding_side="right",
             return_attention_mask=False,
         )
 
         response_logprobs = None
         if output.response_logprobs is not None:
-            pad_size = self.rollout_config.response_length - len(output.response_logprobs)
+            pad_size = max(0, response_length - len(output.response_logprobs))
             response_logprobs = torch.tensor(output.response_logprobs + [0.0] * pad_size).unsqueeze(0)
 
         response_mask = response_mask_output["input_ids"] * response_output["attention_mask"]

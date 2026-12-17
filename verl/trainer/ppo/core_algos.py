@@ -1368,10 +1368,28 @@ def compute_policy_loss_vanilla(
         loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.global_batch_info
     )
 
+    adv_pos_mask = (advantages > 0).float()
+    adv_neg_mask = (advantages < 0).float()
     pg_metrics = {
         "actor/pg_clipfrac": pg_clipfrac.detach().item(),
         "actor/ppo_kl": ppo_kl.detach().item(),
         "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
+        # 2026-12-16: sign-aware clip instrumentation (A>0 high-side vs A<0 low-side).
+        "actor/clip_high_frac": verl_F.masked_mean(torch.gt(ratio, 1 + cliprange_high).float() * adv_pos_mask, response_mask).detach().item(),
+        "actor/clip_low_frac": verl_F.masked_mean(torch.lt(ratio, 1 - cliprange_low).float() * adv_neg_mask, response_mask).detach().item(),
+        "actor/adv_pos_frac": verl_F.masked_mean(adv_pos_mask, response_mask).detach().item(),
+        "actor/adv_neg_frac": verl_F.masked_mean(adv_neg_mask, response_mask).detach().item(),
+        "actor/adv_zero_frac": verl_F.masked_mean((advantages == 0).float(), response_mask).detach().item(),
+        "actor/adv_pos_mass": verl_F.masked_mean(advantages.clamp(min=0), response_mask).detach().item(),
+        "actor/adv_neg_mass": verl_F.masked_mean((-advantages).clamp(min=0), response_mask).detach().item(),
+        "actor/ratio_pos_mean": (
+            verl_F.masked_mean(ratio * adv_pos_mask, response_mask)
+            / verl_F.masked_mean(adv_pos_mask, response_mask).clamp(min=1e-6)
+        ).detach().item(),
+        "actor/ratio_neg_mean": (
+            verl_F.masked_mean(ratio * adv_neg_mask, response_mask)
+            / verl_F.masked_mean(adv_neg_mask, response_mask).clamp(min=1e-6)
+        ).detach().item(),
     }
     return pg_loss, pg_metrics
 

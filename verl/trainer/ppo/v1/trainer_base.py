@@ -72,7 +72,11 @@ from verl.trainer.ppo.utils import (
     need_teacher_policy,
 )
 from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY, ReplayBuffer, ReplayBufferAsync
-from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
+from verl.trainer.ppo.v1.utils import (  # noqa: E402
+    MetricsAggregator,
+    apply_group_relative_length_penalty,
+    compute_advantage_for_multi_trajectories,
+)
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
 from verl.utils.config import omega_conf_to_dataclass
@@ -830,7 +834,13 @@ class PPOTrainer(ABC):
 
         # 4. load dataloader checkpoint
         dataloader_local_path = os.path.join(global_step_folder, "data.pt")
-        if os.path.exists(dataloader_local_path):
+        if os.environ.get("SKIP_DATALOADER_RESUME", "0") == "1":
+            # Resuming with a *different* train file: the saved sampler position
+            # (_sampler_iter_yielded) can exceed the new pool size, and the stateful
+            # sampler then raises StopIteration on restore (observed after swapping
+            # 13,734 -> 10,276 rows). Start the new pool from the top instead.
+            logger.warning("SKIP_DATALOADER_RESUME=1: fresh dataloader (dataset changed)")
+        elif os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
@@ -1612,6 +1622,18 @@ class PPOTrainer(ABC):
         data = DataProto(batch=data.to_padded_tensor())
         data.batch["token_level_scores"] = data.batch["rm_scores"]
         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
+
+        # 0. optional group-relative length penalty (MiniMax-M4 report Sec 6.2.3, Eq. 29).
+        # Runs inside the TaskRunnerV1 Ray actor (_compute_advantage is called there), so the
+        # launcher forwards VERL_GROUP_LEN_PENALTY* through ray_kwargs.ray_init.runtime_env.
+        if os.getenv("VERL_GROUP_LEN_PENALTY", "0") == "1":
+            data, glp_metrics = apply_group_relative_length_penalty(
+                data,
+                rho=float(os.getenv("VERL_GROUP_LEN_PENALTY_RHO", "0.25")),
+                coef=float(os.getenv("VERL_GROUP_LEN_PENALTY_COEF", "0.18")),
+                max_penalty=float(os.getenv("VERL_GROUP_LEN_PENALTY_MAX", "0.3")),
+            )
+            metrics.update(glp_metrics)
 
         # 1. apply kl penalty to rewards
         if self.config.algorithm.use_kl_in_reward:
