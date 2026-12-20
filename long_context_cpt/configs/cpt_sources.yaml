@@ -1,0 +1,169 @@
+# Source catalog for long-context CPT.
+#
+# Run scripts/10_fetch_cpt_sources.py to materialize one normalized JSONL file
+# per enabled source under --out-dir: <out-dir>/<name>.jsonl.
+# Normalized row shapes:
+#   text:     {"id": ..., "text": ..., "title": ..., "url": ..., "license": ...}
+#   messages: {"id": ..., "messages": [...], "tools": [...]?, "answer": ...?,
+#              "resolved": true/false?, "license": ...}
+#
+# Licenses below were checked against Hugging Face metadata during the data
+# survey (2026-12).  Re-check upstream dataset cards and generation-model terms
+# before producing training artifacts; keep attribution/share-alike metadata.
+# long_instruction is a local input because its approved long-form instruction
+# corpus is organization-specific; long_natural has Wikipedia enabled plus an
+# optional local directory for books/papers/whole-repo code.
+
+sources:
+  # ---------------------------------------------------------------- long natural
+  - name: wikipedia_en
+    category: long_natural
+    kind: hf
+    repo_id: wikimedia/wikipedia
+    config: 20231101.en
+    split: train
+    revision: b04c8d1ceb2f5cd4588862100d08de323dccfbaa
+    license: cc-by-sa-3.0
+    format: text
+    text_field: text
+    title_field: title
+    id_field: id
+    url_field: url
+    max_rows: 5000
+    weight: 1.0
+    enabled: true
+    note: "Wikimedia attribution/share-alike obligations; keep title/url/revision"
+
+  - name: wikipedia_zh
+    category: long_natural
+    kind: hf
+    repo_id: wikimedia/wikipedia
+    config: 20231101.zh
+    split: train
+    revision: b04c8d1ceb2f5cd4588862100d08de323dccfbaa
+    license: cc-by-sa-3.0
+    format: text
+    text_field: text
+    title_field: title
+    id_field: id
+    url_field: url
+    max_rows: 5000
+    weight: 1.0
+    enabled: true
+    note: "Wikimedia attribution/share-alike obligations; keep title/url/revision"
+
+  - name: long_natural_local
+    category: long_natural
+    kind: local_text_dir
+    path: /data/cpt/long_natural
+    enabled: false
+    license: user-supplied
+    include_exts: [".txt", ".md", ".rst"]
+    max_file_bytes: 2000000
+    note: "books/papers/web/whole-repo code/professional long text; supply license-reviewed files"
+
+  # ---------------------------------------------------------------- math
+  - name: finemath_4plus
+    category: math
+    kind: hf
+    repo_id: HuggingFaceTB/finemath
+    config: finemath-4plus
+    split: train
+    revision: null
+    license: odc-by
+    format: text
+    text_field: text
+    max_rows: 20000
+    weight: 1.0
+    enabled: true
+    note: "high-quality math web text; cross-source dedup against OpenWebMath/MegaMath"
+
+  - name: open_web_math
+    category: math
+    kind: hf
+    repo_id: open-web-math/open-web-math
+    split: train
+    revision: null
+    license: odc-by
+    format: text
+    text_field: text
+    url_field: url
+    max_rows: 20000
+    weight: 1.0
+    enabled: true
+    note: "math web corpus overlapping FineMath/MegaMath; dedup is mandatory"
+
+  # ---------------------------------------------------------------- logic reasoning
+  - name: open_thoughts3
+    category: logic_reasoning
+    kind: hf
+    repo_id: open-thoughts/OpenThoughts3-1.2M
+    split: train
+    revision: null
+    license: apache-2.0
+    format: messages
+    messages_field: conversations
+    max_rows: 10000
+    weight: 1.0
+    enabled: true
+    note: "human/gpt conversations mapped to user/assistant; instruction-style CoT; decontaminate MATH-500/AIME before production"
+
+  - name: proof_pile_2_algebraic
+    category: logic_reasoning
+    kind: hf
+    repo_id: EleutherAI/proof-pile-2
+    config: algebraic-stack
+    split: train
+    revision: null
+    license: "underlying-subset-licenses"
+    format: text
+    text_field: text
+    max_rows: 10000
+    weight: 1.0
+    enabled: false
+    note: "formal proof/logic raw text; verify config name and per-subset licenses before enabling"
+
+  # ---------------------------------------------------------------- agentic
+  - name: toucan
+    category: agentic
+    kind: hf
+    repo_id: Agent-Ark/Toucan-1.5M
+    config: Qwen3
+    split: train
+    revision: null
+    license: apache-2.0
+    format: messages
+    messages_field: messages
+    tools_field: available_tools
+    id_field: uuid
+    max_rows: 5000
+    weight: 1.0
+    enabled: true
+    note: "real MCP multi-turn tool trajectories; messages/tools are JSON strings; review underlying MCP terms and observation quality"
+
+  - name: swe_smith
+    category: agentic
+    kind: hf
+    repo_id: SWE-bench/SWE-smith-trajectories
+    config: default
+    split: tool
+    revision: null
+    license: mit
+    format: messages
+    messages_field: messages
+    resolved_field: resolved
+    require_resolved: true
+    max_rows: 5000
+    weight: 1.0
+    enabled: true
+    note: "code agent trajectories; split tool (also xml/ticks available); keep resolved=true; review underlying 128 repositories and Claude output terms"
+
+  # ---------------------------------------------------------------- long instruction
+  - name: long_instruction_local
+    category: long_instruction
+    kind: local_jsonl
+    path: /data/cpt/long_instruction.jsonl
+    enabled: false
+    license: user-supplied
+    format: messages
+    note: "license-approved long QA/summary/instruction JSONL with messages array"

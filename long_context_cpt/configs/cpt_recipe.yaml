@@ -1,0 +1,105 @@
+# Long-context CPT (mid-training) recipe for Qwen3-4B.
+# Replay is intentionally removed.  The mixture keeps long natural documents
+# as the backbone and adds math, logic reasoning and agentic trajectories.
+
+version: 1
+seed: 20261220
+
+# ------------------------------------------------------------------ mixture
+# Shares are token shares of each split (train and val use the same recipe).
+categories:
+  order: [long_natural, math, logic_reasoning, agentic, long_instruction]
+  shares:
+    long_natural: 0.50
+    math: 0.15
+    logic_reasoning: 0.10
+    agentic: 0.10
+    long_instruction: 0.15
+  # Source-level weights live in cpt_sources.yaml.
+
+# ------------------------------------------------------------------ stages
+# 40K -> 80K -> 128K -> 200K, 2.0B train tokens in total.
+stages:
+  1a:
+    total_train_tokens: 800000000
+    max_tokens: 81920
+    length_buckets:
+      - {name: "4-16k",  min: 1024,   max: 16384}
+      - {name: "16-40k", min: 16384,  max: 40960}
+      - {name: "40-80k", min: 40960,  max: 81920}
+  1b:
+    total_train_tokens: 700000000
+    max_tokens: 131072
+    length_buckets:
+      - {name: "4-32k",  min: 1024,   max: 32768}
+      - {name: "32-64k", min: 32768,  max: 65536}
+      - {name: "64-96k", min: 65536,  max: 98304}
+      - {name: "96-128k", min: 98304, max: 131072}
+  1c:
+    total_train_tokens: 500000000
+    max_tokens: 204800
+    length_buckets:
+      - {name: "4-64k",   min: 1024,   max: 65536}
+      - {name: "64-120k", min: 65536,  max: 122880}
+      - {name: "120-160k", min: 122880, max: 163840}
+      - {name: "160-200k", min: 163840, max: 204800}
+
+# ------------------------------------------------------------------ splits
+val_ratio: 0.02
+min_tokens: 1024
+shard_tokens: 20000000
+chars_per_token: 3.6
+require_tokenizer: true
+
+# ------------------------------------------------------------------ filters
+filters:
+  long_natural:
+    min_tokens: 2048
+  math:
+    min_tokens: 1024
+    verify_answers: true
+  logic_reasoning:
+    min_tokens: 1024
+    verify_answers: true
+  long_instruction:
+    min_tokens: 1024
+    verify_answers: false
+  agentic:
+    min_tokens: 1024
+    min_assistant_turns: 1
+    max_assistant_turns: 25
+    min_tool_calls: 1
+    require_resolved: false
+    drop_error_tool_response: true
+
+# ------------------------------------------------------------------ decontamination
+# Only checked against source metadata (source name, id, url, title) so natural
+# text discussions of a benchmark name are not dropped by accident.
+decontamination:
+  drop_path_patterns:
+    - swe-bench
+    - swebench
+    - swe_rebench
+    - terminal-bench
+    - terminal_bench
+    - r2e-gym
+    - r2e_gym
+    - longbench
+    - ruler
+    - helmet
+    - nolima
+    - infinitebench
+    - cl-bench
+    - math-500
+    - aime
+  drop_text_patterns: []
+
+# ------------------------------------------------------------------ gates
+validation:
+  max_category_share_deviation: 0.03
+  max_val_category_share_deviation: 0.05
+  require_all_categories: true
+  min_rows_per_category: 1
+  sample_rows_per_bucket: 8
+  require_license: true
+  reject_budget_overrides_for_training: true
