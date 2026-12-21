@@ -264,6 +264,14 @@ def distillation_loss(
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    from verl.utils import tensordict_utils as tu
+
+    config.global_batch_info["batch_num_weighted_tokens"] = tu.get_non_tensor_data(
+        data=data, key="batch_num_weighted_tokens", default=None
+    )
+    config.global_batch_info["loss_alpha"] = tu.get_non_tensor_data(
+        data=data, key="loss_alpha", default=0.8
+    )
 
     if loss_config.use_policy_gradient:
         # Use negative distillation loss as reward, as done by https://thinkingmachines.ai/blog/on-policy-distillation/.

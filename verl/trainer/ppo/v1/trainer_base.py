@@ -76,6 +76,7 @@ from verl.trainer.ppo.v1.utils import (  # noqa: E402
     MetricsAggregator,
     apply_group_relative_length_penalty,
     compute_advantage_for_multi_trajectories,
+    compute_thinking_lengths,
 )
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
@@ -1615,25 +1616,38 @@ class PPOTrainer(ABC):
 
     def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the advantage of the batch."""
-        fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob", "values"]
+        fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob", "values", "responses"]
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
         response_mask = data["response_mask"]
         data = DataProto(batch=data.to_padded_tensor())
         data.batch["token_level_scores"] = data.batch["rm_scores"]
         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
+        responses = data.batch.pop("responses", None)
 
-        # 0. optional group-relative length penalty (MiniMax-M4 report Sec 6.2.3, Eq. 29).
-        # Runs inside the TaskRunnerV1 Ray actor (_compute_advantage is called there), so the
-        # launcher forwards VERL_GROUP_LEN_PENALTY* through ray_kwargs.ray_init.runtime_env.
-        if os.getenv("VERL_GROUP_LEN_PENALTY", "0") == "1":
-            data, glp_metrics = apply_group_relative_length_penalty(
-                data,
-                rho=float(os.getenv("VERL_GROUP_LEN_PENALTY_RHO", "0.25")),
-                coef=float(os.getenv("VERL_GROUP_LEN_PENALTY_COEF", "0.18")),
-                max_penalty=float(os.getenv("VERL_GROUP_LEN_PENALTY_MAX", "0.3")),
-            )
-            metrics.update(glp_metrics)
+        # 0. group-relative over-length penalty (MiniMax-M4 report Sec 6.2.3, Eq. 29).
+        # Runs inside the TaskRunnerV1 Ray actor (_compute_advantage is called there).  The Ray
+        # cluster is multi-node and never restarted, so env forwarding is not reliable: the
+        # knobs are HARDCODED here.  Length = thinking segment only (tokens up to and including
+        # the first </think>) plus a 256-token response grace so response text beyond the grace
+        # still counts; rows without a think end (tool calls) fall back to the full response.
+        len_mode = "think"
+        think_ids = self.tokenizer.encode("</think>", add_special_tokens=False)
+        think_token_id = think_ids[-1]
+        think_lengths = compute_thinking_lengths(
+            responses,
+            data.batch["response_mask"],
+            think_token_id,
+            response_grace=256,
+        )
+        data, glp_metrics = apply_group_relative_length_penalty(
+            data,
+            rho=0.25,
+            coef=0.18,
+            max_penalty=0.3,
+            lengths=think_lengths,
+        )
+        metrics.update(glp_metrics)
 
         # 1. apply kl penalty to rewards
         if self.config.algorithm.use_kl_in_reward:

@@ -82,7 +82,8 @@ policy_loss:
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
 clip_ratio_c: 3.0
 
-# Loss aggregation mode: "token-mean", "token-sum", "seq-mean-token-sum", "seq-mean-token-mean", or "seq-mean-token-sum-norm"
+# Loss aggregation mode: "token-mean", "token-sum", "token-mean-alpha", "seq-mean-token-sum", "seq-mean-token-mean", or "seq-mean-token-sum-norm"
+# ("token-mean-alpha" = exponential interpolation between token-mean and seq-mean-token-mean with fixed alpha=0.8)
 loss_agg_mode: token-mean
 
 # Scale factor for "seq-mean-token-sum-norm" loss aggregation mode.

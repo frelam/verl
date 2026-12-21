@@ -32,6 +32,7 @@ from veomni.utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_posit
 
 import verl.utils.torch_functional as verl_F
 from verl.trainer.config import CheckpointConfig
+from verl.trainer.ppo.core_algos import _TOKEN_MEAN_ALPHA, weighted_num_tokens
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
 from verl.utils.device import get_device_id, get_device_name
@@ -402,6 +403,13 @@ class VeOmniEngine(FSDPEngine):
             batch_num_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
         )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
+        # global normalizer Z = sum_i L_i^{1-alpha} for the "token-mean-alpha" aggregation mode
+        batch_num_weighted_tokens = weighted_num_tokens(data["loss_mask"]).to(get_device_id())
+        torch.distributed.all_reduce(
+            batch_num_weighted_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
+        )
+        tu.assign_non_tensor(data, batch_num_weighted_tokens=batch_num_weighted_tokens.item())
+        tu.assign_non_tensor(data, loss_alpha=_TOKEN_MEAN_ALPHA)
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(

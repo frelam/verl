@@ -152,6 +152,7 @@ def apply_group_relative_length_penalty(
     coef: float = 0.18,
     max_penalty: float = 0.3,
     min_group_size: int = 2,
+    lengths: torch.Tensor | None = None,
 ) -> tuple[DataProto, dict[str, float]]:
     """Group-relative over-length penalty, Eq. (29) of the MiniMax-M4 report (Sec 6.2.3).
 
@@ -162,12 +163,20 @@ def apply_group_relative_length_penalty(
     per-source target lets every long trajectory hit the cap and get the same penalty.
 
     The reward tensor is the last-token one-hot ``token_level_scores``, so the penalty is
-    subtracted at each row's last valid token.  Positive rows are floored at 0 (so a
-    successful trajectory can never rank below a failed one, Eq. 31), while failed rows
-    are pushed below zero according to their excess length.
+    subtracted at each row's last valid token.  Positive rows keep a positive residue (so a
+    successful trajectory can never rank below a failed one, Eq. 31).  Rows with ``score <= 0``
+    are left untouched (penalty 0): ranking failed attempts by length made the policy prefer
+    "answer early and stop" inside all-wrong groups, so length is only compared among correct
+    solutions.
+
+    ``lengths`` overrides the per-row length used for the penalty (e.g. the thinking-only
+    token count); when omitted the full masked response length is used.
     """
     mask = data.batch["response_mask"].float()
-    lengths = mask.sum(dim=-1).float()
+    if lengths is None:
+        lengths = mask.sum(dim=-1).float()
+    else:
+        lengths = lengths.to(mask.device, dtype=torch.float32)
     scores = data.batch["token_level_scores"].sum(dim=-1).float()
     uids = data.non_tensor_batch["uid"]
 
@@ -181,17 +190,27 @@ def apply_group_relative_length_penalty(
         if len(idxs) < min_group_size:
             continue
         gi = torch.tensor(idxs, device=scores.device, dtype=torch.long)
-        g_len = lengths[gi]
+        # length is only compared among *correct* rows (see the ordering note below), so a
+        # group with fewer than min_group_size correct rows has nothing to compare.
+        pos = gi[scores[gi] > 0]
+        if len(pos) < min_group_size:
+            continue
+        g_len = lengths[pos]
         q = torch.quantile(g_len, rho)
         qs.append(float(q))
         excess = (g_len - q).clamp(min=0.0)
         p = (coef * excess / q.clamp(min=1.0)).clamp(max=max_penalty)
-        pen[gi] = p
+        pen[pos] = p
 
-    # ordering preservation: never let a positive row fall below 0; failed rows take the
-    # full penalty (negative shaped reward, still ordered below every positive row)
+    # ordering preservation: a positive row keeps at least 0.50 (its own score if smaller) so
+    # it can never tie or fall below any non-correct row (abstain <= 0.00, wrong <= -0.02).
+    # The 0.50 floor also keeps the group mean above the abstain/wrong rows so they get
+    # negative advantage.
     s = scores
-    pen = torch.where(s > 0, torch.minimum(pen, s), pen)
+    pos_floor = torch.minimum(torch.clamp(s * 0.5, min=0.50), s)
+    pos_floor = torch.where(s > 0, pos_floor, torch.zeros_like(s))
+    # wrong rows (s <= 0) carry no length penalty: never rank failed attempts by length.
+    pen = torch.where(s > 0, torch.minimum(pen, s - pos_floor), torch.zeros_like(pen))
     shaped = s - pen
     new_tls = torch.zeros_like(data.batch["token_level_scores"])
     last_idx = (mask.sum(dim=-1).long() - 1).clamp(min=0)
@@ -207,7 +226,34 @@ def apply_group_relative_length_penalty(
     }
     if qs:
         metrics["group_len_pen/q_mean"] = float(sum(qs) / len(qs))
+    metrics["group_len_pen/len_mean"] = float(lengths.mean().item())
     return data, metrics
+
+
+def compute_thinking_lengths(
+    responses: torch.Tensor,
+    response_mask: torch.Tensor,
+    think_token_id: int,
+    response_grace: int = 0,
+) -> torch.Tensor:
+    """Per-row token count used by the group length penalty.
+
+    With ``response_grace == 0`` this is the thinking segment (tokens up to and
+    including the first ``</think>``), falling back to the full masked response for
+    rows without the token (tool calls).  ``response_grace > 0`` additionally counts
+    response tokens beyond ``response_grace``, so switching the penalty to the
+    think segment cannot be dodged by moving text into the visible response.
+    """
+    mask = response_mask.float()
+    full = mask.sum(dim=-1).float()
+    is_end = (responses == think_token_id) & (mask > 0)
+    has_end = is_end.any(dim=1)
+    idx = is_end.float().argmax(dim=1).float() + 1.0
+    think = torch.where(has_end, idx, full)
+    if response_grace <= 0:
+        return think
+    resp_excess = (full - think - float(response_grace)).clamp(min=0.0)
+    return think + resp_excess
 
 
 def compute_advantage_for_multi_trajectories(

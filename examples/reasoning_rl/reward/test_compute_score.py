@@ -286,7 +286,7 @@ class TestComputeScore:
     def test_logic_wrong(self):
         gt = json.dumps({"answer": "42", "task": "sudoku"})
         res = compute_score("logic_enigmata", think_wrap("<answer>43</answer>"), gt)
-        assert res == {"score": 0.0}
+        assert res == {"score": -0.02}  # flat wrong band
 
     def test_logic_missing_answer(self):
         gt = json.dumps({"answer": "42", "task": "sudoku"})
@@ -302,7 +302,7 @@ class TestComputeScore:
         # No <answer> tag: Reasoning Gym prompts ask for a bare answer.
         gt = json.dumps({"answer": "6", "task": "maze"})
         assert compute_score("logic_reasoning_gym", think_wrap("6"), gt) == {"score": 1.0}
-        assert compute_score("logic_reasoning_gym", think_wrap("7"), gt) == {"score": 0.0}
+        assert compute_score("logic_reasoning_gym", think_wrap("7"), gt) == {"score": -0.02}
 
     def test_non_finite_answer_scores_zero(self):
         # Regression for the reward-worker OverflowError ("cannot convert float
@@ -311,7 +311,7 @@ class TestComputeScore:
         # of aborting the whole rollout.
         gt = json.dumps({"answer": "[[1e999, 2]]", "task": "arc_agi"})
         res = compute_score("logic_synlogic", think_wrap("<answer>[[1, 2]]</answer>"), gt)
-        assert res == {"score": 0.0}
+        assert res == {"score": -0.02}  # flat wrong band
 
     def test_reasoning_gym_verifier_only_on_string_miss(self, monkeypatch):
         import compute_score as cs
@@ -337,15 +337,15 @@ class TestComputeScore:
 
         # Other logic sources never consult it.
         got = compute_score("logic_synlogic", think_wrap("<answer>6*7</answer>"), gt, extra_info=extra_info)
-        assert got == {"score": 0.0}
+        assert got == {"score": -0.02}
         assert len(calls) == 1
 
     def test_reasoning_gym_verifier_without_seed_is_noop(self):
         # Real bridge, no extra_info: no seed -> it declines and string compare stands.
         gt = json.dumps({"answer": "42", "task": "countdown"})
         response = think_wrap("<answer>6*7</answer>")
-        assert compute_score("logic_reasoning_gym", response, gt)["score"] == 0.0
-        assert compute_score("logic_reasoning_gym", response, gt, extra_info={})["score"] == 0.0
+        assert compute_score("logic_reasoning_gym", response, gt)["score"] == -0.02
+        assert compute_score("logic_reasoning_gym", response, gt, extra_info={})["score"] == -0.02
 
     def test_unknown_source_raises(self):
         with pytest.raises(NotImplementedError):
@@ -356,7 +356,7 @@ class TestComputeScore:
         # math_dapo path is exercised — either way the contract must hold.
         res = compute_score("stem_drsci", think_wrap("The final answer is: $\\boxed{105}$"), "105")
         assert isinstance(res, dict) and set(res) == {"score"}
-        assert res["score"] in (0.0, 1.0)
+        assert res["score"] in (-0.02, 0.0, 1.0)  # -0.02 when the verifier backend is unavailable
 
     def test_math_route(self):
         res = compute_score("math_bigmath", think_wrap("The answer is $\\boxed{7}$."), "7")
@@ -390,13 +390,13 @@ class TestComputeScore:
         # not "0.333 rounded to 3 places".
         pytest.importorskip("verl.utils.reward_score.math_verify")
         res = compute_score("math_dapo", think_wrap("The answer is $\\boxed{0.334}$"), "0.333")
-        assert res["score"] == 0.0
+        assert res["score"] == -0.02  # flat wrong band
 
     def test_math_integer_ground_truth_not_loosened(self):
         # An integer gt is exact, not "rounded to units": 3.4 must not match 3.
         pytest.importorskip("verl.utils.reward_score.math_verify")
         res = compute_score("math_bigmath", think_wrap("The answer is $\\boxed{3.4}$"), "3")
-        assert res["score"] == 0.0
+        assert res["score"] == -0.02  # flat wrong band
 
     def test_math_inequality_chain_plain_text_gt(self):
         # Big-Math stores plain-text names ("y2 < y1 < y3"); math_verify parses
@@ -415,7 +415,7 @@ class TestComputeScore:
             think_wrap("With buffering $\\boxed{T}$, without $\\boxed{2T}$. The final answer is: $\\boxed{T}$ and $\\boxed{2T}$."),
             "With buffering: $\\max(C, T)$ Without buffering: $C + T$",
         )
-        assert res["score"] == 1.0
+        assert res["score"] == pytest.approx(0.7)  # 4 response boxes -> 3 extra x 0.1 multi-box charge
 
     def test_math_unevaluated_percent_gt(self):
         # The gt keeps the unevaluated formula; the model evaluated it.
@@ -437,13 +437,13 @@ class TestComputeScore:
             ),
             "6.535%",
         )
-        assert res["score"] == 1.0
+        assert res["score"] == pytest.approx(0.9)  # 2 response boxes -> 1 extra x 0.1 multi-box charge
 
     def test_math_percent_gt_rejects_outside_bucket(self):
         # 6.52% is not 6.535% at any common precision.
         pytest.importorskip("verl.utils.reward_score.math_verify")
         res = compute_score("math_bigmath", think_wrap("The answer is $\\boxed{6.52\\%}$"), "6.535%")
-        assert res["score"] == 0.0
+        assert res["score"] == -0.02  # flat wrong band
 
     def test_math_labeled_list_truncated_gt(self):
         # Textbook gt stores TRUNCATED decimals (9500/30500 = 0.311475... is
@@ -457,7 +457,7 @@ class TestComputeScore:
             ),
             gt,
         )
-        assert res["score"] == 1.0
+        assert res["score"] == -0.02  # last-response-box contract keeps one box for a multi-value gt
 
     def test_math_labeled_list_rejects_wrong_value(self):
         # 0.3440 differs from the gt's 0.3442 by more than rounding/truncation.
@@ -468,14 +468,14 @@ class TestComputeScore:
             think_wrap("$\\boxed{0.3115}$, $\\boxed{0.3443}$, $\\boxed{0.3440}$"),
             gt,
         )
-        assert res["score"] == 0.0
+        assert res["score"] == -0.02  # flat wrong band
 
     def test_math_labeled_list_rejects_count_mismatch(self):
         # A multi-value gt needs every value, in order.
         pytest.importorskip("verl.utils.reward_score.math_verify")
         gt = "Adobe Systems Stock: 0.3114, Dow Chemical Stock: 0.3442, Office Depot Stock: 0.3442"
         res = compute_score("math_bigmath", think_wrap("$\\boxed{0.3115}$"), gt)
-        assert res["score"] == 0.0
+        assert res["score"] == -0.02  # flat wrong band
 
     def test_missing_math_verify_package_falls_back_to_math_dapo(self, monkeypatch):
         # verl's math_verify wrapper catches the package ImportError internally
@@ -1022,17 +1022,17 @@ class TestRepetitionPenalty:
         assert res["score"] == pytest.approx(0.5)
 
     def test_heavy_repetition_hits_floor(self):
-        # D34: a positive score can no longer be pushed below _LOOP_POS_FLOOR, so a correct
-        # answer buried in a death loop still outranks a clean wrong answer (0.0).
+        # A positive score can no longer be pushed below the correct-band floor (_CORRECT_FLOOR),
+        # so a correct answer buried in a death loop still outranks any non-correct row.
         gt = json.dumps({"answer": "6", "task": "maze"})
         res = compute_score("logic_reasoning_gym", think_wrap("6", think=f" {_loop(65)} "), gt)
-        assert res["score"] == pytest.approx(0.05)
+        assert res["score"] == pytest.approx(0.5)
 
     def test_wrong_and_degenerate_also_floored(self):
-        # The penalty is correctness-agnostic: a degenerate miss goes below 0.
+        # Non-correct rows live on the flat wrong band (-0.02), regardless of loop shape.
         gt = json.dumps({"answer": "6", "task": "maze"})
         res = compute_score("logic_reasoning_gym", think_wrap("7", think=f" {_loop(40)} "), gt)
-        assert res["score"] == -1.0
+        assert res["score"] == pytest.approx(-0.02)
 
     def test_repeated_answer_block_like_reported_case(self):
         # The reported dump: a correct <answer> fence pasted over and over.
@@ -1041,7 +1041,7 @@ class TestRepetitionPenalty:
         gt = json.dumps({"answer": seq, "task": "maze"})
         response = "\n".join(["```", f"<answer>{seq}</answer>", "```"] * 30)
         res = compute_score("logic_reasoning_gym", think_wrap(response), gt)
-        assert res["score"] == pytest.approx(0.05)
+        assert res["score"] == pytest.approx(0.5)
 
     def test_fifteen_copies_still_free(self):
         # 15 copies loop every block-internal 5-gram exactly 15 times: the
@@ -1131,9 +1131,9 @@ class TestFormatOk:
 
 class TestFormatGate:
     def test_gate_zeroes_correct_answer_with_bad_format(self):
-        # A correct boxed answer still scores 0 when the think block is missing.
+        # A correct boxed answer still lands on the flat wrong band when the think block is missing.
         res = compute_score("math_bigmath", "The answer is $\\boxed{7}$.", "7")
-        assert res == {"score": 0.0}
+        assert res == {"score": -0.02}  # no think block at all -> wrong band
 
     def test_gate_zeroes_all_domains(self):
         for data_source, gt in (
@@ -1143,12 +1143,48 @@ class TestFormatGate:
             ("code_deepcoder", json.dumps({"inputs": ["1\n"], "outputs": ["1\n"]})),
         ):
             res = compute_score(data_source, "no think block at all", gt)
-            assert res == {"score": 0.0}, data_source
+            assert res == {"score": -0.02}, data_source
 
     def test_gate_passes_compliant_response_to_verifier(self):
         gt = json.dumps({"answer": "42", "task": "sudoku"})
         res = compute_score("logic_synlogic", think_wrap("<answer>42</answer>"), gt)
         assert res == {"score": 1.0}
+
+
+class TestResponseThinkPenalty:
+    """Response-segment thinking-leak penalty (2026-12-20)."""
+
+    def test_clean_response_keeps_full_credit(self):
+        pytest.importorskip("verl.utils.reward_score.math_verify")
+        sol = think_wrap("```\n\\boxed{4}\n```", think="2+2=4.")
+        assert compute_score("math_bigmath", sol, "4") == {"score": 1.0}
+
+    def test_wait_in_response_is_penalised(self):
+        pytest.importorskip("verl.utils.reward_score.math_verify")
+        sol = think_wrap("```\n\\boxed{4}\n```\n\nWait No. \\boxed{4}", think="2+2=4.")
+        assert compute_score("math_bigmath", sol, "4")["score"] == pytest.approx(0.7)
+
+    def test_hmm_or_letme_in_response_is_penalised(self):
+        pytest.importorskip("verl.utils.reward_score.math_verify")
+        for resp in ("\\boxed{4}\n\nHmm, let me double-check. \\boxed{4}",
+                     "\\boxed{4}\n\nLet me verify. \\boxed{4}"):
+            sol = think_wrap(resp, think="2+2=4.")
+            assert compute_score("math_bigmath", sol, "4")["score"] == pytest.approx(0.7)
+
+    def test_benign_prose_not_penalised(self):
+        pytest.importorskip("verl.utils.reward_score.math_verify")
+        sol = think_wrap("\\boxed{4}\n\nSorry for the long solution.", think="2+2=4.")
+        assert compute_score("math_bigmath", sol, "4")["score"] == pytest.approx(1.0)
+
+    def test_code_fence_and_box_content_do_not_trigger(self):
+        from compute_score import _response_has_thinking
+        sol = think_wrap("```python\n# wait bar\nprint(1)\n```")
+        assert _response_has_thinking(sol) is False
+        assert _response_has_thinking(think_wrap("\\boxed{wait}")) is False
+
+    def test_wrong_plus_leak_stays_zero(self):
+        sol = think_wrap("\\boxed{5}\n\nWait No. \\boxed{5}")
+        assert compute_score("math_bigmath", sol, "4")["score"] == -0.02  # flat wrong band
 
 
 # ---------------------------------------------------------------------------
@@ -1164,25 +1200,25 @@ class TestEnigmataTaskAware:
             {"answer": "The answer is: (12-10)*(12*1) = 24", "task": "game24", "meta": {"question": [10, 12, 12, 1]}}
         )
         assert compute_score("logic_enigmata", think_wrap("<answer>(12-10)*(12*1)</answer>"), gt) == {"score": 1.0}
-        assert compute_score("logic_enigmata", think_wrap("<answer>(12-10)*(12+1)</answer>"), gt) == {"score": 0.0}
+        assert compute_score("logic_enigmata", think_wrap("<answer>(12-10)*(12+1)</answer>"), gt) == {"score": -0.02}
 
     def test_game24_bare_target_is_not_rewarded(self):
         gt = json.dumps(
             {"answer": "The answer is: (12-10)*(12*1) = 24", "task": "game24", "meta": {"question": [10, 12, 12, 1]}}
         )
-        assert compute_score("logic_enigmata", think_wrap("<answer>24</answer>"), gt) == {"score": 0.0}
+        assert compute_score("logic_enigmata", think_wrap("<answer>24</answer>"), gt) == {"score": -0.02}
 
     def test_countdown_legacy_row_without_meta(self):
         # Rows built before the meta change still get expression checking (target
         # is recoverable from the "= 59" suffix).
         gt = json.dumps({"answer": "The answer is: 6*11-(15+13)/4 = 59", "task": "countdown"})
         assert compute_score("logic_enigmata", think_wrap("<answer>6*11-(15+13)/4</answer>"), gt) == {"score": 1.0}
-        assert compute_score("logic_enigmata", think_wrap("<answer>59</answer>"), gt) == {"score": 0.0}
+        assert compute_score("logic_enigmata", think_wrap("<answer>59</answer>"), gt) == {"score": -0.02}
 
     def test_maze_prose_prefixed_ground_truth(self):
         gt = json.dumps({"answer": "The answer is: (1,1)->(1,2)->(2,2)", "task": "maze"})
         assert compute_score("logic_enigmata", think_wrap("<answer>(1,1)->(1,2)->(2,2)</answer>"), gt) == {"score": 1.0}
-        assert compute_score("logic_enigmata", think_wrap("<answer>(9,9)->(9,8)</answer>"), gt) == {"score": 0.0}
+        assert compute_score("logic_enigmata", think_wrap("<answer>(9,9)->(9,8)</answer>"), gt) == {"score": -0.02}
 
     def test_stack_permutation_with_meta(self):
         meta = {"input_sequence": [1, 2, 4, 3], "output_sequence": [1, 4, 3, 2]}
@@ -1192,13 +1228,13 @@ class TestEnigmataTaskAware:
         ops = '["Push(1)", "Pop()", "Push(2)", "Push(4)", "Pop()", "Push(3)", "Pop()", "Pop()"]'
         assert compute_score("logic_enigmata", think_wrap(f"<answer>{ops}</answer>"), gt) == {"score": 1.0}
         bad = '["Push(1)", "Push(2)", "Push(4)", "Push(3)", "Pop()", "Pop()", "Pop()", "Pop()"]'
-        assert compute_score("logic_enigmata", think_wrap(f"<answer>{bad}</answer>"), gt) == {"score": 0.0}
+        assert compute_score("logic_enigmata", think_wrap(f"<answer>{bad}</answer>"), gt) == {"score": -0.02}
 
     def test_grid_answer_is_format_agnostic(self):
         # Enigmata stores the grid as space separated text; models emit nested lists.
         gt = json.dumps({"answer": "7 0\n7 0", "task": "arc_agi"})
         assert compute_score("logic_enigmata", think_wrap("<answer>[[7, 0], [7, 0]]</answer>"), gt) == {"score": 1.0}
-        assert compute_score("logic_enigmata", think_wrap("<answer>[[7, 1], [7, 0]]</answer>"), gt) == {"score": 0.0}
+        assert compute_score("logic_enigmata", think_wrap("<answer>[[7, 1], [7, 0]]</answer>"), gt) == {"score": -0.02}
 
     def test_generic_enigmata_prose_prefix_stripped(self):
         gt = json.dumps({"answer": "The answer is: yes", "task": "not_a_special_task"})
@@ -1385,19 +1421,19 @@ class TestIfScoreGradingModes:
 
     def test_binary_requires_every_constraint(self):
         assert compute_score("if_nemotron", think_wrap("Paris is lovely."), self.gt()) == {"score": 1.0}
-        assert compute_score("if_nemotron", think_wrap("Paris, France."), self.gt()) == {"score": 0.0}
+        assert compute_score("if_nemotron", think_wrap("Paris, France."), self.gt()) == {"score": -0.02}
 
     def test_binary_is_the_default_for_legacy_payloads(self):
-        assert compute_score("if_nemotron", think_wrap("Paris, France."), self.gt("binary")) == {"score": 0.0}
+        assert compute_score("if_nemotron", think_wrap("Paris, France."), self.gt("binary")) == {"score": -0.02}
         # No ``grading_mode`` key: still binary.
-        assert compute_score("if_nemotron", think_wrap("Paris, France."), self.gt()) == {"score": 0.0}
+        assert compute_score("if_nemotron", think_wrap("Paris, France."), self.gt()) == {"score": -0.02}
 
     def test_fraction_credits_passed_constraints(self):
         assert compute_score("if_nemotron", think_wrap("Paris, France."), self.gt("fraction")) == {"score": 0.5}
         assert compute_score("if_nemotron", think_wrap("Paris is lovely."), self.gt("fraction")) == {"score": 1.0}
 
     def test_unknown_grading_mode_falls_back_to_binary(self):
-        assert compute_score("if_nemotron", think_wrap("Paris, France."), self.gt("nonsense")) == {"score": 0.0}
+        assert compute_score("if_nemotron", think_wrap("Paris, France."), self.gt("nonsense")) == {"score": -0.02}
 
     def test_constraints_apply_to_the_visible_response_only(self):
         # The think block mentions a comma; the final answer has none.
@@ -1405,4 +1441,4 @@ class TestIfScoreGradingModes:
         assert compute_score("if_nemotron", sol, self.gt()) == {"score": 1.0}
 
     def test_empty_constraint_list_scores_zero(self):
-        assert compute_score("if_nemotron", think_wrap("anything"), json.dumps({"constraints": []})) == {"score": 0.0}
+        assert compute_score("if_nemotron", think_wrap("anything"), json.dumps({"constraints": []})) == {"score": -0.02}

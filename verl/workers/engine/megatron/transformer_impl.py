@@ -29,6 +29,7 @@ from tensordict import TensorDict
 import verl.utils.torch_functional as verl_F
 from verl.models.mcore import get_mcore_weight_converter
 from verl.trainer.config import CheckpointConfig
+from verl.trainer.ppo.core_algos import _TOKEN_MEAN_ALPHA, weighted_num_tokens
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.megatron_checkpoint_manager import MegatronCheckpointManager
 from verl.utils.dataset.dataset_utils import DatasetPadMode
@@ -836,8 +837,15 @@ class MegatronEngine(BaseEngine):
                 batch_num_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
             )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
+        # global normalizer Z = sum_i L_i^{1-alpha} for the "token-mean-alpha" aggregation mode
+        batch_num_weighted_tokens = weighted_num_tokens(data["loss_mask"]).to(get_device_id())
+        if not self.engine_config.dynamic_context_parallel:
+            torch.distributed.all_reduce(
+                batch_num_weighted_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
+            )
+        tu.assign_non_tensor(data, batch_num_weighted_tokens=batch_num_weighted_tokens.item())
+        tu.assign_non_tensor(data, loss_alpha=_TOKEN_MEAN_ALPHA)
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
-
         # Global routed-token count for the per-token-loss regime (consumed in
         # postprocess_micro_batch_func). Static CP replicates real tokens inside
         # each CP group, so one DP all-reduce yields the global value; the DCP

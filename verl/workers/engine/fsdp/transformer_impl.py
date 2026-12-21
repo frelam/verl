@@ -34,6 +34,7 @@ from torch.distributed.tensor import DTensor
 import verl.utils.torch_functional as verl_F
 from verl.models.transformers.monkey_patch import apply_monkey_patch
 from verl.trainer.config import CheckpointConfig
+from verl.trainer.ppo.core_algos import _TOKEN_MEAN_ALPHA, weighted_num_tokens
 from verl.utils import tensordict_utils as tu
 from verl.utils.activation_offload import enable_activation_offloading
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
@@ -707,11 +708,21 @@ class FSDPEngine(BaseEngine):
         return_model_output = tu.get_non_tensor_data(data=data, key="return_model_output", default=False)
 
         # compute num_tokens in global batch for loss normalization
-        batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
+        lm = data["loss_mask"]
+        batch_num_tokens = (lm.values().sum() if lm.is_nested else lm.sum()).to(get_device_id())
         torch.distributed.all_reduce(
             batch_num_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
         )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
+
+        # global normalizer Z = sum_i L_i^{1-alpha} for the "token-mean-alpha" aggregation mode.
+        # loss_mask may be a nested (jagged) tensor here; weighted_num_tokens() handles both.
+        batch_num_weighted_tokens = weighted_num_tokens(lm, alpha=_TOKEN_MEAN_ALPHA).to(get_device_id())
+        torch.distributed.all_reduce(
+            batch_num_weighted_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
+        )
+        tu.assign_non_tensor(data, batch_num_weighted_tokens=batch_num_weighted_tokens.item())
+        tu.assign_non_tensor(data, loss_alpha=_TOKEN_MEAN_ALPHA)
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(

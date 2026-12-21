@@ -1137,6 +1137,60 @@ def compute_rewards(token_level_scores, old_log_prob, ref_log_prob, kl_ratio):
     return token_level_scores - kl * kl_ratio
 
 
+# Exponent alpha for the "token-mean-alpha" loss aggregation mode (hardcoded on purpose:
+# the Ray cluster is long-lived and env forwarding to workers is unreliable).
+# alpha in [0, 1] interpolates between token-mean (alpha=0) and seq-mean-token-mean (alpha=1):
+#   per-sequence weight w_i ~ 1 / L_i^alpha, loss = sum_i w_i * sum_t loss_{i,t} / sum_j w_j * L_j,
+#   i.e. the denominator is Z = sum_j L_j^{1-alpha} (summed over the global batch).
+_TOKEN_MEAN_ALPHA = 0.8
+
+
+def _per_seq_token_counts(loss_mask: torch.Tensor) -> torch.Tensor:
+    """Return per-sequence valid token counts L_i as a 1-D float tensor.
+
+    Handles padded (bs, len) tensors as well as nested (jagged) loss masks.
+    """
+    if getattr(loss_mask, "is_nested", False):
+        try:
+            per_seq = torch.segment_reduce(
+                loss_mask.values().to(torch.float32), "sum", lengths=loss_mask.offsets().diff()
+            )
+            return per_seq.reshape(-1)
+        except Exception:
+            offsets = loss_mask.offsets()
+            vals = loss_mask.values().to(torch.float32)
+            n = offsets.numel() - 1
+            if n <= 0:
+                return vals.new_zeros(0)
+            return torch.stack([vals[offsets[i] : offsets[i + 1]].sum() for i in range(n)])
+    per_seq = loss_mask.sum(dim=-1).to(torch.float32)
+    if per_seq.dim() == 0:
+        per_seq = per_seq.reshape(1)
+    return per_seq.reshape(-1)
+
+
+def weighted_num_tokens(loss_mask: torch.Tensor, alpha: float = _TOKEN_MEAN_ALPHA) -> torch.Tensor:
+    """Compute Z = sum_i L_i^{1-alpha} over the sequences in ``loss_mask``.
+
+    This is the global normalizer used by the "token-mean-alpha" aggregation mode;
+    it is meant to be all-reduced (SUM) across data-parallel ranks, mirroring
+    ``batch_num_tokens``. Fully masked sequences (L_i == 0) contribute 0 (they are
+    excluded, consistent with the seq-mean modes).
+
+    Args:
+        loss_mask: (bs, response_length) padded tensor or nested (jagged) tensor.
+        alpha: interpolation exponent in [0, 1].
+
+    Returns:
+        scalar float32 tensor equal to sum_i L_i^{1-alpha}.
+    """
+    seq_lengths = _per_seq_token_counts(loss_mask)
+    if seq_lengths.numel() == 0:
+        return seq_lengths.new_zeros(())
+    weights = seq_lengths.clamp(min=1) ** (-float(alpha))
+    return (weights * seq_lengths).sum()
+
+
 def agg_loss(
     loss_mat: torch.Tensor,
     loss_mask: torch.Tensor,
@@ -1145,6 +1199,8 @@ def agg_loss(
     batch_num_tokens: Optional[int] = None,
     global_batch_size: Optional[int] = None,
     loss_scale_factor: Optional[int] = None,
+    batch_num_weighted_tokens: Optional[float] = None,
+    loss_alpha: float = _TOKEN_MEAN_ALPHA,
 ):
     """
     Aggregate the loss across global batch to ensure the loss is invariant to fsdp/megatron parallelism.
@@ -1152,6 +1208,12 @@ def agg_loss(
     NOTE: The returned loss has different behaviors for different backend:
     - FSDP: the loss is directly used for backward.
     - Megatron: the loss should be scaled by `num_microbatches` and `cp_size` for pp schedule.
+
+    The "token-mean-alpha" mode interpolates exponentially between token-mean and
+    seq-mean-token-mean: each sequence i gets weight w_i ∝ 1 / L_i^alpha (L_i = its
+    number of valid tokens in loss_mask), so
+      loss = sum_i w_i * sum_t loss_{i,t} / sum_j (w_j * L_j),  alpha = _TOKEN_MEAN_ALPHA (0.8).
+    alpha=0 reduces to token-mean, alpha=1 to seq-mean-token-mean.
 
     Args:
         loss_mat: micro batch loss matrix, (bs, response_length)
@@ -1162,6 +1224,9 @@ def agg_loss(
         global_batch_size: global batch size
         loss_scale_factor: scale factor for "seq-mean-token-sum-norm" mode. If None, uses loss_mask.shape[-1].
             Set this to a constant value to ensure consistent normalization throughout training.
+        batch_num_weighted_tokens: global (all-reduced) sum_j L_j^{1-alpha} for "token-mean-alpha".
+            If None (single rank / no DP), computed locally from loss_mask.
+        loss_alpha: exponent alpha for "token-mean-alpha" mode.
 
     Returns:
         loss: `a scalar torch.Tensor`
@@ -1173,6 +1238,23 @@ def agg_loss(
                 raise ValueError("(global) batch_num_tokens is required when dp_size > 1")
             batch_num_tokens = loss_mask.sum()
         loss = verl_F.masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
+    elif loss_agg_mode == "token-mean-alpha":
+        if getattr(loss_mask, "is_nested", False):
+            loss_mat = loss_mat.to_padded_tensor(0.0)
+            loss_mask = loss_mask.to_padded_tensor(0)
+        alpha = float(loss_alpha)
+        seq_lengths = loss_mask.sum(dim=-1).to(torch.float32)  # L_i
+        if seq_lengths.dim() == 0:
+            seq_lengths = seq_lengths.reshape(1)
+            loss_mat = loss_mat.reshape(1, -1)
+            loss_mask = loss_mask.reshape(1, -1)
+        weights = seq_lengths.clamp(min=1) ** (-alpha)  # w_i ∝ L_i^{-alpha}
+        if batch_num_weighted_tokens is None:
+            if dp_size > 1:
+                raise ValueError("(global) batch_num_weighted_tokens is required when dp_size > 1")
+            batch_num_weighted_tokens = (weights * seq_lengths).sum()
+        weighted_loss = loss_mat * weights.to(loss_mat.dtype).unsqueeze(-1)
+        loss = verl_F.masked_sum(weighted_loss, loss_mask) / batch_num_weighted_tokens * dp_size
     elif loss_agg_mode == "token-sum":
         # DDP/FSDP average gradients across data-parallel ranks. Scaling each
         # rank's local token sum by dp_size makes the reduced gradient equal to
@@ -2155,6 +2237,8 @@ def compute_value_loss(
     batch_num_tokens: Optional[int] = None,
     global_batch_size: Optional[int] = None,
     loss_scale_factor: Optional[int] = None,
+    batch_num_weighted_tokens: Optional[float] = None,
+    loss_alpha: float = _TOKEN_MEAN_ALPHA,
 ):
     """
     Compute the clipped value-function loss for PPO.
@@ -2202,6 +2286,8 @@ def compute_value_loss(
         batch_num_tokens=batch_num_tokens,
         global_batch_size=global_batch_size,
         loss_scale_factor=loss_scale_factor,
+        batch_num_weighted_tokens=batch_num_weighted_tokens,
+        loss_alpha=loss_alpha,
     )
     vf_clipfrac = verl_F.masked_mean(torch.gt(vf_losses2, vf_losses1).float(), response_mask)
     return vf_loss, vf_clipfrac

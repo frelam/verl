@@ -123,8 +123,10 @@ Format gate
 
 Before routing, every response must follow the Qwen3-4B thinking-template
 shape — one non-empty ``<think>...</think>`` block followed by a non-empty
-final response (``format_ok``). Non-compliant generations score 0 regardless
-of answer correctness, and never reach the code sandbox.
+final response (``format_ok``). Non-compliant generations never reach the
+domain verifier; they are charged as unfinished trajectories on the flat
+wrong band of ``_repetition_adjusted`` (-0.02), which keeps them strictly
+below an honest abstention (0.00).
 
 Repetition penalty
 ------------------
@@ -304,16 +306,30 @@ def _math_score(solution_str: str, ground_truth: str) -> float:
     zeroes ``0.81a``).
     """
     ground_truth = str(ground_truth)
+    # Strict verification only looks at the LAST \boxed{} of the visible response.
+    # math_verify / math_dapo pick the rightmost box; collapsing the response to its
+    # final commitment makes the verifier agree with the answer contract and drops
+    # any think-block scratchpad boxes.  The last-resort matchers keep the full string.
+    # The math contract ALWAYS requires a \boxed{} in the visible response: without
+    # one, the last-resort matchers would parse the prose body and credit any number
+    # list ("12, 19, 24, 204" -> "-logp" any-match / FiniteSet any-overlap hedge).
+    head, sep, body = solution_str.partition("</think>")
+    if not _extract_all_boxed(body if sep else solution_str):
+        return 0.0
+    strict_input = _collapse_to_last_response_boxed(solution_str)
     if _MATH_VERIFY_AVAILABLE:
         try:
             from verl.utils.reward_score import math_verify
 
-            score = float(math_verify.compute_score(solution_str, ground_truth))
+            score = float(math_verify.compute_score(strict_input, ground_truth))
             if score:
                 return score
             # Strict verifier said no -- the ground-truth-noise last resorts get
-            # their say before the miss is final.
-            return 1.0 if _math_last_resort(solution_str, ground_truth) else 0.0
+            # their say before the miss is final.  They see the SAME collapsed
+            # single-answer string: otherwise a response that boxes a list of
+            # candidate values would let the fallback matchers scan every box
+            # (the multi-box hedge exploit).
+            return 1.0 if _math_last_resort(strict_input, ground_truth) else 0.0
         except ImportError:
             pass
         except Exception as e:  # never let one bad sample kill the reward pass
@@ -329,11 +345,11 @@ def _math_score(solution_str: str, ground_truth: str) -> float:
     # rule first -- every prompt in this mix asks for ``\boxed{}`` -- then the
     # Minerva "Answer: X" rule, so the fallback stays useful for either shape.
     for strict_box in (True, False):
-        res = math_dapo.compute_score(solution_str, ground_truth, strict_box_verify=strict_box)
+        res = math_dapo.compute_score(strict_input, ground_truth, strict_box_verify=strict_box)
         acc = float(res["acc"]) if isinstance(res, dict) else float(res)
         if acc:
             return acc
-    return 1.0 if _math_last_resort(solution_str, ground_truth) else 0.0
+    return 1.0 if _math_last_resort(strict_input, ground_truth) else 0.0
 
 
 # A ground truth stored as a plain decimal with a fraction part, e.g. "0.333";
@@ -394,7 +410,10 @@ def _safe_float_expr(expr) -> float | None:
         pass
     try:
         value = float(expr)
-    except (TypeError, ValueError, OverflowError):
+    except Exception:  # noqa: BLE001
+        # sympy's evalf can raise KeyError (seen: ""KeyError: 'cot'"") on exotic nodes; a bad
+        # answer must score 0, not abort the whole verifier (which zeroes a possibly-correct
+        # trajectory, e.g. math_geometry).
         return None
     return value if math.isfinite(value) else None
 
@@ -645,6 +664,11 @@ def _labeled_decimal_match(solution_str: str, gt_candidate: str) -> bool:
         return False
     pred_buckets = _pred_decimal_buckets(solution_str)
     if not pred_buckets:
+        return False
+    # single-answer ground truth: a prediction that lists several candidate
+    # values ("\boxed{3, 7}") must not be credited by any-overlap -- that is the
+    # multi-box hedge inside a single box.
+    if len(gt_buckets) == 1 and len(pred_buckets) != 1:
         return False
     if len(gt_buckets) == 1:
         return any(
@@ -1390,8 +1414,76 @@ def _numeric_literal_match(solution_str: str, ground_truth: str) -> bool:
     return pred == gold
 
 
+def _pred_multi_valued(solution_str: str) -> bool:
+    """True when the prediction parses into several candidate values.
+
+    Two hedge shapes:
+      * the answer box holds several values (``\\boxed{3, 7}`` / ``\\boxed{3 \\text{ or } 7}``);
+      * the response body is a value list with no box at all (``12, 19, 24, 204`` or
+        ``$12, 19, 24, 204$``): parsing yields a FiniteSet with >1 members.
+    Such an answer must not be credited against a single-answer ground truth by the
+    additive last-resort matchers (any-overlap hedging).
+    """
+    boxed = _extract_boxed(solution_str)
+    text = boxed if boxed is not None else _extract_final_response(solution_str)
+    if text is None or len(text) > 800:
+        return False
+    try:
+        from math_verify.parser import ExprExtractionConfig, LatexExtractionConfig, parse
+    except ImportError:
+        return False
+    # Also catch "204 \text{ (or 24)}" / plain "204 or 24" text forms that parse to a single
+    # Integer because the "or" is dropped by the latex parser.
+    if re.search(r"(?i)\(\s*or\b|\bor\s+[0-9-]", text):
+        return True
+    try:
+        try:
+            parsed = parse(f"${text}$", (ExprExtractionConfig(), LatexExtractionConfig()), parsing_timeout=None)
+        except TypeError:
+            parsed = parse(f"${text}$", (ExprExtractionConfig(), LatexExtractionConfig()))
+    except Exception:
+        return False
+    import sympy as sp
+    for e in parsed:
+        if isinstance(e, tuple):
+            e = e[0]
+        if isinstance(e, sp.FiniteSet) and len(e.args) > 1:
+            return True
+    return False
+
+
+def _gt_multi_branch(ground_truth: str) -> bool:
+    """True when the ground truth itself is a multi-answer ('X or Y', set)."""
+    if _OR_MARKER_RE.search(ground_truth):
+        return True
+    cand = _extract_boxed(ground_truth) or ground_truth.strip()
+    try:
+        from math_verify.parser import ExprExtractionConfig, LatexExtractionConfig, parse
+    except ImportError:
+        return False
+    try:
+        try:
+            parsed = parse(f"${cand}$", (ExprExtractionConfig(), LatexExtractionConfig()), parsing_timeout=None)
+        except TypeError:
+            parsed = parse(f"${cand}$", (ExprExtractionConfig(), LatexExtractionConfig()))
+    except Exception:
+        return False
+    import sympy as sp
+    for e in parsed:
+        if isinstance(e, tuple):
+            e = e[0]
+        if isinstance(e, sp.FiniteSet) and len(e.args) > 1:
+            return True
+    return False
+
+
 def _math_last_resort(solution_str: str, ground_truth: str) -> bool:
     """Credit-adding fallbacks for known ground-truth format noise."""
+    # Single-answer ground truth + multi-candidate prediction box is the
+    # in-box hedge ("\boxed{3, 7}"): only the multi-branch ground truth
+    # path (_or_branch_match) may credit one of its branches.
+    if _pred_multi_valued(solution_str) and not _gt_multi_branch(ground_truth):
+        return False
     return (
         _numeric_literal_match(solution_str, ground_truth)
         or _rounded_decimal_match(solution_str, ground_truth)
@@ -1540,12 +1632,12 @@ def _code_score(
 # ---------------------------------------------------------------------------
 
 
-def _extract_boxed(text: str) -> str | None:
-    """Return the content of the last \\boxed{...} with balanced braces."""
-    starts = [m.end() for m in _BOXED_RE.finditer(text)]
-    if not starts:
+def _first_boxed_content(text: str) -> str | None:
+    """Content of the FIRST \\boxed{...} with balanced braces (None when absent)."""
+    m = _BOXED_RE.search(text)
+    if not m:
         return None
-    i = starts[-1]
+    i = m.end()
     depth = 1
     for j in range(i, len(text)):
         if text[j] == "{":
@@ -1555,6 +1647,76 @@ def _extract_boxed(text: str) -> str | None:
             if depth == 0:
                 return text[i:j]
     return None
+
+
+def _last_boxed_content(text: str) -> str | None:
+    """Content of the LAST \\boxed{...} with balanced braces (None when absent)."""
+    contents = _extract_all_boxed(text)
+    return contents[-1] if contents else None
+
+
+def _collapse_to_last_response_boxed(solution_str: str) -> str:
+    """Rewrite the string so only the LAST \\boxed{} of the visible response remains.
+
+    The answer contract is the last boxed answer the visible response commits to.
+    Replacing the response body with just that box pins verification to it (the
+    verifiers themselves pick the rightmost box, which now agrees with the contract,
+    and scratchpad boxes from think are dropped).  When the response carries no
+    boxed answer the string is returned untouched so the "Final Answer:" /
+    last-line matchers keep working.
+    """
+    head, sep, body = solution_str.partition("</think>")
+    if not sep:
+        head, body = "", solution_str
+    content = _last_boxed_content(body)
+    if content is None:
+        # No boxed answer in the visible response: strip any boxes from the think
+        # block so math_verify cannot pick a scratchpad box as the final answer.
+        if sep:
+            head = _strip_boxed(head)
+            return f"{head}{sep}\n{body}"
+        return solution_str
+    return f"{head}{sep}\n\\boxed{{{content}}}"
+
+
+def _strip_boxed(text: str) -> str:
+    """Remove every balanced \\boxed{...} occurrence from text."""
+    spans = []
+    for m in _BOXED_RE.finditer(text):
+        i = m.end()
+        depth = 1
+        for j in range(i, len(text)):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    spans.append((m.start(), j + 1))
+                    break
+    if not spans:
+        return text
+    out = []
+    prev = 0
+    for a, b in spans:
+        out.append(text[prev:a])
+        prev = b
+    out.append(text[prev:])
+    return "".join(out)
+
+
+def _extract_boxed(text: str) -> str | None:
+    """Return the content of the LAST \\boxed{...} with balanced braces.
+
+    Only the visible response (after ``</think>``) is searched when a think block
+    is present: boxes written inside the reasoning scratchpad must never be the
+    answer the verifier compares.  Ground truths carry no ``</think>`` and are
+    scanned whole.
+    """
+    head, sep, body = text.partition("</think>")
+    if sep:
+        text = body
+    contents = _extract_all_boxed(text)
+    return contents[-1] if contents else None
 
 
 def _extract_all_boxed(text: str) -> list[str]:
@@ -2060,14 +2222,16 @@ _REP_FLOOR = -1.0
 # -1 advantage is broadcast over every token of a 20k-token trajectory, so it cannot localise the
 # loop either. Loop rows now get one fixed, bounded deduction instead, which keeps the ordering
 # correct > correct+loop > clean wrong > wrong+loop. Env-tunable; 0 disables the special case.
-_LOOP_PENALTY = float(os.getenv("VERL_LOOP_PENALTY", "0.2"))
+_LOOP_PENALTY = float(os.getenv("VERL_LOOP_PENALTY", "0.25"))
 # A death loop that still ends on the right answer is usually *productive*: on the s80 val set,
 # 26/240 samples recovered a wrong first \boxed{} into a correct final one, while 1/240 lost a
 # correct first answer to a later re-box. Charging the full loop penalty to those recoveries
 # teaches "commit early, even if wrong" — the exact behaviour the D34 block below was written to
 # avoid. So the deduction is split: a looped-but-correct rollout pays a small toll, a looped-wrong
 # one keeps the full charge. Ordering stays correct > correct+loop > clean wrong > wrong+loop.
-_LOOP_PENALTY_CORRECT = float(os.getenv("VERL_LOOP_PENALTY_CORRECT", "0.15"))
+# NB (2026-12-19): defaults match exp2_env.sh and the Ray cluster is multi-node/never restarted,
+# so env forwarding is not reliable — the code defaults are the source of truth.
+_LOOP_PENALTY_CORRECT = float(os.getenv("VERL_LOOP_PENALTY_CORRECT", "0.08"))
 _LOOP_POS_FLOOR = float(os.getenv("VERL_LOOP_POS_FLOOR", "0.05"))
 _LOOP_MIN_REPEAT = int(os.getenv("VERL_LOOP_MIN_REPEAT", "12"))
 # Tightened 2026-12-10: the 12x rule let the policy migrate from "Wait Wait …" to
@@ -2170,21 +2334,150 @@ def _repetition_penalty(text: str) -> float:
     return _REP_STEP * (excess // _REP_STEP_PER)
 
 
+# Multi-box penalty (2026-12-19): a response that boxes several answers in the visible
+# response is answer-flipping ("Final Final Answer: \\boxed{26} ... \\boxed{27}").  Verification
+# takes the LAST response box; this adds a linear charge per EXTRA box occurrence (duplicates
+# included -- "the answer is always the same \\boxed{X}" spam is still noise), floored strictly
+# ABOVE a wrong trajectory (0.0) so boxing many answers can never score worse than a clean
+# wrong one.  Hardcoded: the Ray cluster is never restarted, so env forwarding is not reliable.
+# Response-segment thinking penalty (2026-12-20): the visible response after </think> must be
+# just the answer.  When the model is still deliberating there ("Wait No. ...", "Hmm ...",
+# "Let me ...", "Actually ..."), the response has leaked thinking; charge a fixed deduction so
+# the last box is a commitment, not another scratchpad.  Markers are searched only after
+# removing ```code``` fences (HumanEval answers are code) and \\boxed{...} spans, so a plain
+# answer or a code block never triggers it.  Hardcoded like the other reward knobs.
+_RESPONSE_THINK_PENALTY = 0.2
+_RESPONSE_THINK_MARKER_RE = re.compile(
+    r"\bwait\b|\bhmm+\b|\bhold\s+on\b|\boops\b|\bi\s+give\s+up\b"
+    r"|\bi'?m\s+stuck\b|\bi\s+am\s+stuck\b|\bi\s+don['’]?t\s+know\b|\bnot\s+sure\b"
+    r"|\bplaceholder\b|\bfinal\s+guess\b|\blet\s+me\b",
+    re.IGNORECASE,
+)
+
+
+def _response_has_thinking(solution_str: str) -> bool:
+    """True when the visible response (after </think>) still contains thinking markers."""
+    head, sep, body = solution_str.partition("</think>")
+    if not sep:
+        body = solution_str
+    cleaned = re.sub(r"```.*?```", " ", body, flags=re.S)
+    cleaned = _strip_boxed(cleaned)
+    return bool(_RESPONSE_THINK_MARKER_RE.search(cleaned))
+
+
+_MULTI_BOX_PENALTY = 0.1
+_MULTI_BOX_POS_FLOOR = 0.50
+
+# Reward bands (2026-12-21, rev 3): THREE bands, and the two non-correct bands are FLAT
+# CONSTANTS — no internal penalty of any kind.
+#
+# Why flat: GRPO normalises advantage inside each prompt group: adv = (r - mean)/std.  If wrong
+# (or abstain) rows carry different scores, the group mean can fall inside the wrong-band range:
+# e.g. 1 correct at 0.50 + 15 wrong spanning [-0.08,-0.02] -> mean = (0.5-1.2)/16 = -0.044, so
+# the wrong row at -0.02 (above the mean) gets a POSITIVE advantage and the gradient is pulled
+# toward that wrong behaviour.  Same in an all-wrong group (all rows wrong -> mean is inside the
+# wrong band -> the least-penalised wrong rows get positive advantage).  With a single constant
+# per non-correct band:
+#   * any group with >= 1 correct row: mean > every non-correct value (since c_min=0.50 > 0.0 >
+#     -0.02 and the mean of the group is a convex combination that includes a 0.50 row) ->
+#     every non-correct row gets NEGATIVE advantage, every correct row POSITIVE;
+#   * a group with no correct row: all rows share the same constant -> std = 0 -> adv = 0 ->
+#     no gradient at all.
+# Do NOT add per-row penalties inside the abstain / wrong bands: that re-opens the hole above.
+#
+#   CORRECT  [0.50, 1.00]  verifier score > 0.  Inside: loop -0.08, each extra \\boxed{} -0.10,
+#                          response-segment thinking leak -0.20, group-relative length
+#                          (correct rows only, applied in trainer) up to -0.30; floor 0.50.
+#   ABSTAIN  0.00          finished </think>, no committed answer (honest "I cannot solve it").
+#   WRONG   -0.02          committed a wrong answer, or no </think> at all (hit the token cap).
+_CORRECT_FLOOR = 0.50
+_ABSTAIN_SCORE = 0.00
+_ABSTAIN_DEGEN_PENALTY = 0.01
+_ABSTAIN_FLOOR = -0.01
+_WRONG_SCORE = -0.02
+_LONG_DIGIT_RUN_RE = re.compile(r"\d{40,}")
+
+
+def _committed_answer(body: str) -> bool:
+    """True when the visible response commits to a concrete answer.
+
+    Commitment = a \\boxed{} / <answer> / fenced block, or any non-trivial answer text that does
+    not read like an explicit abstention ("I cannot solve this", "I give up", ...).  A bare answer
+    (e.g. a maze digit sequence) counts as committed; an empty or abstention-only response does not.
+    """
+    if _extract_all_boxed(body):
+        return True
+    if re.search(r"<answer>", body):
+        return True
+    if "```" in body:
+        return True
+    if _ABSTAIN_TEXT_RE.search(body):
+        return False
+    return bool(re.search(r"\w", body))
+
+
+_ABSTAIN_TEXT_RE = re.compile(
+    r"(cannot|can'?t|can\s+not|unable\s+to)\s+(solve|determine|figure|compute|answer|find)"
+    r"|\bi\s+(do\s+not|don'?t|do\s+n[o']t)\s+know\b|\bgive\s+up\b|\bno\s+answer\b",
+    re.IGNORECASE,
+)
+
+
+def _wrong_band_score(solution_str: str) -> float:
+    """Score for any non-correct (base 0) row.
+
+    Wrong (committed answer that scored 0, or no </think> at all) -> flat -0.02, no internal
+    distinction: a spread inside the wrong band lets the group mean fall inside that spread and
+    hands a positive advantage to the "least bad" wrong row (see the band comment above).
+    Abstain (finished </think>, no committed answer) may be internally distinguished by a tiny
+    degeneracy tune: clean 0.00, loop / 40+ digit run -0.01 (bounded so 15*0.01 < 0.50 keeps the
+    group mean above every abstain value whenever a correct row exists).
+    """
+    head, sep, body = solution_str.partition("</think>")
+    if sep and not _committed_answer(body):
+        loop = _find_loop_start(solution_str) is not None or _repetition_penalty(solution_str) > 0
+        digits = _LONG_DIGIT_RUN_RE.search(solution_str) is not None
+        pen = _ABSTAIN_DEGEN_PENALTY if (loop or digits) else 0.0
+        return max(_ABSTAIN_SCORE - pen, _ABSTAIN_FLOOR)
+    return _WRONG_SCORE
+
+
+def _response_distinct_boxed(solution_str: str) -> int:
+    """Number of distinct \\boxed{} contents in the visible response (after </think>)."""
+    head, sep, body = solution_str.partition("</think>")
+    if not sep:
+        body = solution_str
+    seen = {c.strip() for c in _extract_all_boxed(body)}
+    seen.discard("")
+    return len(seen)
+
+
+def _response_boxed_count(solution_str: str) -> int:
+    """Total \\boxed{} occurrences in the visible response (including duplicates)."""
+    head, sep, body = solution_str.partition("</think>")
+    if not sep:
+        body = solution_str
+    return len(_extract_all_boxed(body))
+
+
 def _repetition_adjusted(solution_str: str, score: float) -> float:
-    """Style is only allowed to matter among *correct* solutions.
+    """Reward bands (2026-12-21, rev 3): three bands, non-correct bands are FLAT constants.
 
-    Why: GRPO normalises the advantage inside each prompt group
-    (`norm_adv_by_std_in_grpo=True`, so adv = (r - mean)/std). If wrong answers carry different
-    scores (clean 0.0 vs looping -0.08), a group where the model gets *nothing* right still emits a
-    full-strength gradient — the clean wrong sample gets a positive advantage and the looping one a
-    negative one — i.e. unsolvable problems teach nothing but "commit early and stop". That is
-    exactly the drift measured on the previous lineage (long-band accuracy 17 % → 10 % while the
-    >25k band went from 13 % to 43 % floored). So:
+        CORRECT  [0.50, 1.00]   base score > 0 (verifier says the answer is right)
+        ABSTAIN  0.00           finished </think>, no answer committed
+        WRONG   -0.02           committed an answer that scored 0, or no </think> at all
 
-    * ``score <= 0`` (wrong, or abstention) -> a flat 0.0: all-wrong groups become zero-variance and
-      contribute no gradient at all, whatever the text looks like;
-    * ``score > 0`` -> the loop / n-gram deduction still applies, floored at ``_LOOP_POS_FLOOR``, so
-      a clean solution still outranks a correct-but-looping one.
+    Only the CORRECT band has in-band refinement (loop -0.08, extra \\boxed{} -0.10,
+    response-segment thinking leak -0.20, 40+ digit garbage / repetition via the loop
+    penalty); floor 0.50.  The ABSTAIN and WRONG bands are single constants with NO internal
+    penalty: any spread inside a non-correct band lets the group mean fall inside that spread,
+    which hands a positive advantage to the "least bad" non-correct row (all-wrong and
+    all-abstain groups would otherwise emit gradients).  With flat non-correct bands:
+      * group with >= 1 correct row -> mean strictly above every non-correct value ->
+        correct rows adv > 0, every non-correct row adv < 0;
+      * group with no correct row -> all rows equal -> std = 0 -> adv = 0 (no gradient).
+    Non-zero negative bases (verdict penalties such as abstention / judgment_only = -1.0)
+    keep their own signal untouched.
 
     Set ``VERL_STYLE_PENALTY_ON_WRONG=1`` to restore the old behaviour (penalty also on wrong rows).
     """
@@ -2192,7 +2485,7 @@ def _repetition_adjusted(solution_str: str, score: float) -> float:
     # only a *zero* base score is a plain wrong answer; negative bases are verdict penalties
     # (abstention/judgment_only rows return -1) and must keep their signal
     if abs(score) < 1e-9 and not style_on_wrong:
-        return 0.0
+        return _wrong_band_score(solution_str)
     looped = _find_loop_start(solution_str) is not None
     if looped:
         if score > 0:
@@ -2204,8 +2497,67 @@ def _repetition_adjusted(solution_str: str, score: float) -> float:
     else:
         pen = _repetition_penalty(solution_str)
     if score > 0:
-        return max(score - pen, _LOOP_POS_FLOOR)
+        out = max(score - pen, _CORRECT_FLOOR)
+        extra = _response_boxed_count(solution_str) - 1
+        if extra > 0:
+            out = max(out - _MULTI_BOX_PENALTY * extra, _CORRECT_FLOOR)
+        if _response_has_thinking(solution_str):
+            out = max(out - _RESPONSE_THINK_PENALTY, _CORRECT_FLOOR)
+        return out
     return max(score - pen, _REP_FLOOR)
+
+
+# ---------------------------------------------------------------------------
+# verifier-health counters
+# ---------------------------------------------------------------------------
+# A verifier bug must never be invisible: the dispatcher turns any escaping exception into
+# ``score 0``, which looks exactly like a wrong answer in the training metrics. These counters
+# make the failure rate per domain visible: every event is flushed to
+# ``<reasoning_RL>/logs/reward_crash/reward_crash_<pid>.json`` (one file per reward worker) and a
+# summary line is logged at most every ``VERL_CRASH_SUMMARY_S`` seconds, so grep'ing the trainer
+# log is enough to notice a new bug class.
+import time as _time
+
+_CRASH_COUNTS: dict[str, int] = {}
+_CRASH_FIRST: dict[str, float] = {}
+_CRASH_LAST_SUMMARY = 0.0
+_CRASH_SUMMARY_EVERY = float(os.getenv("VERL_CRASH_SUMMARY_S", "600"))
+_CRASH_DIR = os.getenv(
+    "VERL_CRASH_LOG_DIR",
+    os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))))),
+        "logs", "reward_crash",
+    ),
+)
+
+
+def _reward_health(kind: str, data_source, exc: BaseException | None = None) -> None:
+    """Count one scoring event by ``kind``/domain, then publish it (file + throttled summary)."""
+    global _CRASH_LAST_SUMMARY
+    domain = str(data_source or "?").split("_")[0] or "?"
+    key = f"{kind}:{domain}"
+    _CRASH_COUNTS[key] = _CRASH_COUNTS.get(key, 0) + 1
+    _CRASH_FIRST.setdefault(key, _time.time())
+    now = _time.time()
+    try:
+        os.makedirs(_CRASH_DIR, exist_ok=True)
+        path = os.path.join(_CRASH_DIR, f"reward_crash_{os.getpid()}.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"pid": os.getpid(), "updated": now,
+                       "counts": _CRASH_COUNTS, "first_seen": _CRASH_FIRST}, fh)
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001 — accounting must never break scoring
+        pass
+    if now - _CRASH_LAST_SUMMARY >= _CRASH_SUMMARY_EVERY:
+        _CRASH_LAST_SUMMARY = now
+        logger.warning(
+            "[reward-health] pid=%d total=%d %s%s",
+            os.getpid(), sum(_CRASH_COUNTS.values()),
+            " ".join(f"{k}={v}" for k, v in sorted(_CRASH_COUNTS.items())),
+            "" if exc is None else f" last={kind}:{domain}:{type(exc).__name__}",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2243,8 +2595,12 @@ def compute_score(
     copy is right.
     """
     if not format_ok(solution_str):
-        return {"score": _repetition_adjusted(solution_str, 0.0)}
+        _reward_health("format", data_source)
+        # Format contract: a response without a proper <think>...</think> block is scored like a
+        # wrong answer (-0.02), never like a correct one and never like an abstention (0.00).
+        return {"score": _WRONG_SCORE}
     if not data_source.startswith(("math", "code", "logic", "stem", "if", "bbh")):
+        _reward_health("unrouted", data_source)
         raise NotImplementedError(f"Reward function is not implemented for {data_source=}")
     try:
         if data_source.startswith("math"):
@@ -2261,7 +2617,8 @@ def compute_score(
             score = verify_bbh(solution_str, ground_truth, data_source)
         else:  # if_*
             score = _if_score(solution_str, ground_truth)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 — score 0, but never silently
         logger.exception("[reasoning_rl] verifier crashed for %s; scoring 0", data_source)
+        _reward_health("crash", data_source, exc)
         return {"score": _repetition_adjusted(solution_str, 0.0)}
     return {"score": _repetition_adjusted(solution_str, float(score))}

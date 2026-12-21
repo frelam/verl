@@ -16,7 +16,7 @@
 import torch
 from tensordict import TensorDict
 
-from verl.trainer.ppo.core_algos import agg_loss, compute_value_loss, get_policy_loss_fn, kl_penalty
+from verl.trainer.ppo.core_algos import _TOKEN_MEAN_ALPHA, agg_loss, compute_value_loss, get_policy_loss_fn, kl_penalty
 from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.metric import AggregationType, Metric
@@ -66,6 +66,13 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    # normalizer for the "token-mean-alpha" aggregation mode (all-reduced in the engine)
+    config.global_batch_info["batch_num_weighted_tokens"] = tu.get_non_tensor_data(
+        data=data, key="batch_num_weighted_tokens", default=None
+    )
+    config.global_batch_info["loss_alpha"] = tu.get_non_tensor_data(
+        data=data, key="loss_alpha", default=_TOKEN_MEAN_ALPHA
+    )
 
     # assumes that if any of the global batch info is set, the policy_loss_fn will
     # normalize using dp_size/global_bsz/global_token; in this case, metric aggregation should be SUM
@@ -164,6 +171,8 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
     dp_size = data["dp_size"]
     batch_num_tokens = data["batch_num_tokens"]
     global_batch_size = data["global_batch_size"]
+    batch_num_weighted_tokens = tu.get_non_tensor_data(data=data, key="batch_num_weighted_tokens", default=None)
+    loss_alpha = tu.get_non_tensor_data(data=data, key="loss_alpha", default=_TOKEN_MEAN_ALPHA)
 
     # When the loss is normalized over the global batch, each micro-batch contributes a partial sum,
     # so the loss metric must be aggregated with SUM to reflect the global-batch mean.
@@ -194,6 +203,8 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
         batch_num_tokens=batch_num_tokens,
         global_batch_size=global_batch_size,
         loss_scale_factor=config.loss_scale_factor,
+        batch_num_weighted_tokens=batch_num_weighted_tokens,
+        loss_alpha=loss_alpha,
     )
 
     metrics = {
