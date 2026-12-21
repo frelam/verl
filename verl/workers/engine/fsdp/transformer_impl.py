@@ -477,7 +477,13 @@ class FSDPEngine(BaseEngine):
     def _build_optimizer(self, module):
         from verl.workers.config.optimizer import build_optimizer
 
-        optimizer = build_optimizer(module.parameters(), self.optimizer_config)
+        if (
+            self.optimizer_config.optimizer_impl == "verl.utils.fsdp_optimizers"
+            and self.optimizer_config.optimizer == "MuonAdamW"
+        ):
+            if fsdp_version(module) != 2:
+                raise ValueError("Full-matrix MuonAdamW is supported only with FSDP2")
+        optimizer = build_optimizer(module.parameters(), self.optimizer_config, model=module)
 
         return optimizer
 

@@ -295,7 +295,7 @@ class AutomodelOptimizerConfig(OptimizerConfig):
         return super().__post_init__()
 
 
-def build_optimizer(parameters, config: FSDPOptimizerConfig):
+def build_optimizer(parameters, config: FSDPOptimizerConfig, *, model=None):
     """Build an optimizer based on the configuration.
 
     Dynamically imports and instantiates an optimizer class from the specified module.
@@ -303,6 +303,8 @@ def build_optimizer(parameters, config: FSDPOptimizerConfig):
     Args:
         parameters: Model parameters to optimize
         config: FSDPOptimizerConfig with optimizer settings
+        model: Owning module; required by optimizers that classify parameters by role
+            (e.g. FSDP2 ``MuonAdamW``, which splits hidden 2D matrices from AdamW params)
 
     Returns:
         Optimizer instance
@@ -320,6 +322,11 @@ def build_optimizer(parameters, config: FSDPOptimizerConfig):
         # BitsAndBytes AdamW 8bit
         config.optimizer_impl = "bitsandbytes.optim"
         config.optimizer = "AdamW8bit"
+
+        # FSDP2 Muon (hidden 2D matrices) + AdamW (embeddings/norms/biases)
+        config.optimizer_impl = "verl.utils.fsdp_optimizers"
+        config.optimizer = "MuonAdamW"
+        config.override_optimizer_config = {"aux_lr": 1e-5, "distributed_mode": "all_to_all"}
     """
     import importlib
 
@@ -348,4 +355,11 @@ def build_optimizer(parameters, config: FSDPOptimizerConfig):
             f"Available optimizers: {dir(module)}"
         ) from e
 
+    if config.optimizer_impl == "verl.utils.fsdp_optimizers" and config.optimizer == "MuonAdamW":
+        from verl.utils.fsdp_optimizers import muon_parameter_groups
+
+        if model is None:
+            raise ValueError("MuonAdamW requires model for structural parameter grouping")
+        optimizer_args.setdefault("betas", config.betas)
+        return optimizer_cls(muon_parameter_groups(model), **optimizer_args)
     return optimizer_cls(parameters, **optimizer_args)

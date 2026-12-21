@@ -1,4 +1,13 @@
-# Muon optimizer (Megatron backend)
+# Muon optimizer
+
+Supported backends:
+
+- **Megatron** (see below) — exposes Megatron-Core's `TensorParallelMuon`.
+- **FSDP2** (experimental, see the section at the bottom) — native `torch.optim.Muon`
+  Newton–Schulz, Muon on hidden 2D matrices + AdamW on embeddings/norms/biases,
+  bucketed all-to-all for multi-node/multi-GPU (1D FSDP2 or 2D HSDP).
+
+## Megatron backend
 
 This PR exposes Megatron-Core's `TensorParallelMuon` (via `emerging_optimizers`)
 in verl's native Megatron backend. Muon is applied to 2D weight matrices; all
@@ -80,3 +89,75 @@ measured update RMS.
 - `use_layer_wise_distributed_optimizer=True` is what keeps Muon's peak optimizer
   memory below AdamW at 30B scale; without it the layer-wise buffers are not
   distributed.
+
+## FSDP2 backend (experimental)
+
+The native FSDP2 engine supports Muon via `verl/utils/fsdp_optimizers.py`
+(`MuonAdamW`), which reuses PyTorch's native `torch.optim.Muon` Newton–Schulz math
+(requires PyTorch >= 2.9 with `torch.optim.Muon`; verified against PyTorch 2.10.0
+source and tested on 2.15.0 CPU). No extra dependency is needed. Hidden 2D matrices
+(`q/k/v/o_proj`, `gate/up/down_proj`, ...) use Muon; embeddings, output/`v_head`
+heads, norms and biases stay on AdamW. Works with 1D FSDP2 meshes and 2D HSDP
+meshes (`fsdp_size` < world size, `(Replicate(), Shard(0))` placements).
+
+```bash
+python3 -m verl.trainer.main_ppo \
+    ... \
+    actor_rollout_ref.actor.strategy=fsdp2 \
+    actor_rollout_ref.actor.optim.optimizer=MuonAdamW \
+    actor_rollout_ref.actor.optim.optimizer_impl=verl.utils.fsdp_optimizers \
+    actor_rollout_ref.actor.optim.lr=<muon_lr> \
+    actor_rollout_ref.actor.optim.override_optimizer_config="{aux_lr: <adamw_lr>, distributed_mode: all_to_all}"
+```
+
+`override_optimizer_config` keys (see `MuonAdamW.__init__`):
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `aux_lr` | same as `lr` | LR for the AdamW group (embeddings/norms/biases) |
+| `momentum` | `0.95` | Muon momentum |
+| `nesterov` | `True` | Nesterov momentum |
+| `ns_steps` | `5` | Newton–Schulz iterations |
+| `adjust_lr_fn` | `match_rms_adamw` | LR scaling: `match_rms_adamw`, `original`, or null |
+| `distributed_mode` | `all_to_all` | `all_to_all`: bucketed balanced shard exchange (default, recommended for multi-node/multi-GPU); `owner`: one rotating owner per matrix via gather+scatter (also automatic fallback for small buckets or a single matrix over budget); `replicated`: every rank runs NS on the full matrix |
+| `bucket_max_elements` | `67108864` (64M BF16 elements ≈ 128 MiB per buffer) | Memory cap for one all-to-all chunk; lower it if temporary memory is tight, raise it for larger chunks/fewer collectives |
+
+Notes:
+
+- `all_to_all` groups Muon matrices by global shape and splits each shape bucket
+  into chunks whose communication buffers stay within `bucket_max_elements`. In
+  each chunk matrices are assigned round-robin to ranks in the shard subgroup; two
+  equal-size `all_to_all_single` calls gather local row shards to their owners and
+  scatter BF16 orthonormal updates back. Newton–Schulz runs once per matrix with
+  balanced compute; per-rank traffic is about 2× its local shard volume and does
+  not grow with world size. Peak temporary memory is about two communication
+  buffers (≤ 2 × `bucket_max_elements` BF16 elements, ≈ 256 MiB at the default)
+  plus one full-matrix NS scratch on the owner. Buckets with too few matrices
+  (padding > 2×) or a single matrix larger than the budget fall back to `owner`.
+- For multi-node training, either use a 1D mesh spanning nodes (`fsdp_size=-1`) or
+  HSDP with `fsdp_size` set to the node-local GPU count. In the HSDP case each
+  replica runs `all_to_all` only inside its own shard subgroup (typically
+  intra-node), so optimizer communication stays off the cross-node link.
+- `owner` keeps peak temporary memory to one full matrix and runs Newton–Schulz
+  once per matrix, at the cost of a gather+scatter collective per Muon matrix per
+  step. `replicated` is simpler but duplicates full-matrix NS compute and memory
+  on every rank.
+- Muon's effective step differs from AdamW: calibrate `lr` (Muon) and `aux_lr`
+  (AdamW) separately; `match_rms_adamw` scales the update by `0.2*sqrt(max(rows, cols))`
+  so AdamW-tuned LRs transfer approximately.
+- `owner`/`all_to_all` require every Muon DTensor to have exactly one `Shard(0)`
+  placement and `Replicate()` on any other mesh dimension (1D FSDP2 or 2D HSDP);
+  other placements raise a clear error. All ranks must keep the same parameter
+  group order and gradient presence.
+- Works on FSDP2 row-sharded DTensors (including uneven/empty shards) with BF16/FP32
+  compute, gradient clipping, LambdaLR scheduling, checkpointing and optimizer
+  offload through the standard optimizer state interface. Only `strategy=fsdp2` is
+  allowed; FSDP1 raises at optimizer build time.
+- Numerical parity tests live in `tests/workers/test_fsdp_muon_on_cpu.py` (single
+  process, exact vs native `torch.optim.Muon`/`AdamW`) and
+  `tests/workers/test_fsdp_muon_distributed_cpu.py` (2-rank gloo 1D mesh and 4-rank
+  gloo 2D HSDP mesh, including `state_dict`/`load_state_dict` resume). The original
+  MirrorOPD-verl port was validated on CUDA; the new `all_to_all` and HSDP paths
+  have only been exercised on CPU/gloo here. NPU (`torch_npu`) has not been
+  verified yet — if NS matmuls or DTensor collectives misbehave there, try
+  `distributed_mode=owner` or `replicated`, or fall back to AdamW.
