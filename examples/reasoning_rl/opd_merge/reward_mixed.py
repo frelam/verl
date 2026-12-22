@@ -31,21 +31,31 @@ except Exception:  # noqa: BLE001 — never break the rollout on a scoring impor
     _H = None
 
 try:
+    import reasoning_judge as _J
+except Exception:  # noqa: BLE001
+    _J = None
+
+try:
     import bench_rewards as _B
 except Exception:  # noqa: BLE001
     _B = None
 
 
-def _with_aux(payload, solution_str):
+def _with_aux(payload, solution_str, judge_on=False):
     """Guarantee the length-penalty aux keys on every row.
 
     ``reward_loop`` takes the aux key set from the first sample of a batch, so a single tool/bench
     row without ``length_chars/length_target/length_penalty`` would drop the keys for the whole
-    batch (or crash the collation)."""
+    batch (or crash the collation).  The ``judge_*`` keys have the same constraint once the
+    reasoning judge is switched on: tool / bench rows never reach it, so they get the zero
+    defaults here."""
     out = dict(payload) if isinstance(payload, dict) else {"score": float(payload or 0.0)}
     out.setdefault("length_chars", len(solution_str or ""))
     out.setdefault("length_target", 0)
     out.setdefault("length_penalty", 0.0)
+    if judge_on and _J is not None:
+        for key, value in _J.default_aux().items():
+            out.setdefault(key, value)
     return out
 
 
@@ -79,21 +89,22 @@ def compute_score(data_source=None, solution_str=None, ground_truth=None, extra_
     # Capability benchmarks are graded here, not by the training reward: they use formats the
     # training graders do not support (HumanEval's call-based check(), BFCL's call string).
     ds = str(data_source or "")
+    judge_on = _J is not None and _J.is_enabled(kwargs.get("reasoning_judge_enable"))
     if _B is not None and ds.startswith("bench_code"):
-        return _with_aux({"score": _B.humaneval_score(solution_str or "", str(ground_truth))}, solution_str)
+        return _with_aux({"score": _B.humaneval_score(solution_str or "", str(ground_truth))}, solution_str, judge_on)
     if _B is not None and ds.startswith("bench_toolcall"):
-        return _with_aux({"score": _B.bfcl_score(solution_str or "", str(ground_truth))}, solution_str)
+        return _with_aux({"score": _B.bfcl_score(solution_str or "", str(ground_truth))}, solution_str, judge_on)
     if _H is None:
-        return _with_aux({"score": 0.0}, solution_str)
+        return _with_aux({"score": 0.0}, solution_str, judge_on)
     # Train rows carry data_source="reason"; validation rows carry "reason_aime24",
     # "reason_deepmath", ... so that _validate() can report per-set val-core keys.
     if not str(data_source or "").startswith("reason"):
-        return _with_aux({"score": 0.0}, solution_str)
+        return _with_aux({"score": 0.0}, solution_str, judge_on)
     src = ""
     if isinstance(extra_info, dict):
         src = extra_info.get("orig_data_source") or ""
     if not src:
-        return _with_aux({"score": 0.0}, solution_str)
+        return _with_aux({"score": 0.0}, solution_str, judge_on)
     try:
         res = _H.compute_score(
             src,
@@ -102,10 +113,10 @@ def compute_score(data_source=None, solution_str=None, ground_truth=None, extra_
             extra_info,
             **kwargs,
         )
-        out = _with_aux(res, solution_str)
+        out = _with_aux(res, solution_str, judge_on)
         # Training rows only (validation uses reason_aime24/...): per-prompt pass rates for filtering.
         if ds == "reason":
             _append_score_log(extra_info, out)
         return out
     except Exception:  # noqa: BLE001 — mirror the manager's score-0-on-error policy
-        return _with_aux({"score": 0.0}, solution_str)
+        return _with_aux({"score": 0.0}, solution_str, judge_on)

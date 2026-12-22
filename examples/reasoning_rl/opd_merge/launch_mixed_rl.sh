@@ -141,6 +141,20 @@ REWARD=(
     +reward.custom_reward_function.reward_kwargs.length_penalty_targets_path="${LEN_TARGETS:-$ROOT/opd_merge/length_targets_stage8.json}"
     +reward.custom_reward_function.reward_kwargs.length_penalty_coef=${LEN_COEF:-0.18}
     +reward.custom_reward_function.reward_kwargs.length_penalty_max=${LEN_MAX:-0.3}
+    # Reasoning-process judge (examples/reasoning_rl/reward/reasoning_judge.py), OFF by default.
+    # JUDGE_ENABLE=1 grades the <think> block of every correct row through an OpenAI-compatible
+    # judge service and deducts at most JUDGE_MAX inside the correct band (floor 0.50, so
+    # 答对 > 放弃 > 答错 is untouched); the other in-band penalties are compressed to make room.
+    # JUDGE_MODEL empty = first id from GET /models.  JUDGE_THINKING=default leaves the judge's
+    # chat template alone (Qwen3 judges think by default, which costs latency).
+    +reward.custom_reward_function.reward_kwargs.reasoning_judge_enable=${JUDGE_ENABLE:-False}
+    +reward.custom_reward_function.reward_kwargs.reasoning_judge_api_base=${JUDGE_API_BASE:-http://127.0.0.1:8001/v1}
+    +reward.custom_reward_function.reward_kwargs.reasoning_judge_api_key=${JUDGE_API_KEY:-}
+    +reward.custom_reward_function.reward_kwargs.reasoning_judge_model=${JUDGE_MODEL:-}
+    +reward.custom_reward_function.reward_kwargs.reasoning_judge_max=${JUDGE_MAX:-0.2}
+    +reward.custom_reward_function.reward_kwargs.reasoning_judge_timeout=${JUDGE_TIMEOUT:-60}
+    +reward.custom_reward_function.reward_kwargs.reasoning_judge_concurrency=${JUDGE_CONCURRENCY:-16}
+    +reward.custom_reward_function.reward_kwargs.reasoning_judge_enable_thinking=${JUDGE_THINKING:-False}
 )
 
 TRAINER=(

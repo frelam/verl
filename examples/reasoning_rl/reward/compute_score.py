@@ -2460,7 +2460,7 @@ def _response_boxed_count(solution_str: str) -> int:
     return len(_extract_all_boxed(body))
 
 
-def _repetition_adjusted(solution_str: str, score: float) -> float:
+def _repetition_adjusted(solution_str: str, score: float, penalty_scale: float = 1.0) -> float:
     """Reward bands (2026-12-21, rev 3): three bands, non-correct bands are FLAT constants.
 
         CORRECT  [0.50, 1.00]   base score > 0 (verifier says the answer is right)
@@ -2480,6 +2480,12 @@ def _repetition_adjusted(solution_str: str, score: float) -> float:
     keep their own signal untouched.
 
     Set ``VERL_STYLE_PENALTY_ON_WRONG=1`` to restore the old behaviour (penalty also on wrong rows).
+
+    ``penalty_scale`` squeezes the in-band deductions of a CORRECT row (and caps
+    their sum at the scaled band width).  The reasoning judge
+    (``reasoning_judge.py``) passes ``< 1`` when it is enabled so its own capped
+    deduction always has room above ``_CORRECT_FLOOR`` instead of being swallowed
+    by it; 1.0 keeps the deductions exactly as before.
     """
     style_on_wrong = os.getenv("VERL_STYLE_PENALTY_ON_WRONG", "0") == "1"
     # only a *zero* base score is a plain wrong answer; negative bases are verdict penalties
@@ -2497,13 +2503,18 @@ def _repetition_adjusted(solution_str: str, score: float) -> float:
     else:
         pen = _repetition_penalty(solution_str)
     if score > 0:
-        out = max(score - pen, _CORRECT_FLOOR)
+        # Clamping the summed deduction at the band width is equivalent to the
+        # old per-item ``max(..., _CORRECT_FLOOR)`` chain (each step floored at
+        # the same constant), so scale == 1.0 changes nothing.
+        scale = min(1.0, max(0.0, float(penalty_scale)))
+        deduction = pen
         extra = _response_boxed_count(solution_str) - 1
         if extra > 0:
-            out = max(out - _MULTI_BOX_PENALTY * extra, _CORRECT_FLOOR)
+            deduction += _MULTI_BOX_PENALTY * extra
         if _response_has_thinking(solution_str):
-            out = max(out - _RESPONSE_THINK_PENALTY, _CORRECT_FLOOR)
-        return out
+            deduction += _RESPONSE_THINK_PENALTY
+        deduction = min(deduction * scale, (1.0 - _CORRECT_FLOOR) * scale)
+        return max(score - deduction, _CORRECT_FLOOR)
     return max(score - pen, _REP_FLOOR)
 
 
@@ -2573,6 +2584,7 @@ def compute_score(
     sandbox_fusion_url=None,
     concurrent_semaphore=None,
     memory_limit_mb=None,
+    penalty_scale=1.0,
     **kwargs,
 ):
     """Dispatch on the data_source prefix; always returns {"score": float}.
@@ -2593,6 +2605,10 @@ def compute_score(
     n-gram occurrences past a length-scaled allowance, floored at -1 --
     repetition loops can no longer collect full credit just because the last
     copy is right.
+
+    ``penalty_scale`` is forwarded to ``_repetition_adjusted`` so the caller (the
+    mounted dispatcher, which owns the reasoning-judge switch) can reserve room
+    in the correct band for the judge deduction.
     """
     if not format_ok(solution_str):
         _reward_health("format", data_source)
@@ -2620,5 +2636,5 @@ def compute_score(
     except Exception as exc:  # noqa: BLE001 — score 0, but never silently
         logger.exception("[reasoning_rl] verifier crashed for %s; scoring 0", data_source)
         _reward_health("crash", data_source, exc)
-        return {"score": _repetition_adjusted(solution_str, 0.0)}
-    return {"score": _repetition_adjusted(solution_str, float(score))}
+        return {"score": _repetition_adjusted(solution_str, 0.0, penalty_scale)}
+    return {"score": _repetition_adjusted(solution_str, float(score), penalty_scale)}

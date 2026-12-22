@@ -104,6 +104,21 @@ missing from the target file fall back to ``extra_info.domain`` and then to the
 file's ``__default__``.  With no target file the reward is byte-identical to the
 stage-2/3 behaviour.  Route: ``measure_length_targets.py`` -> ``length_targets.env``
 -> stage-4 launcher -> ``reward.custom_reward_function.reward_kwargs.*``.
+
+Reasoning-process judge (optional)
+----------------------------------
+
+The rule-based branches above only read the final answer, so a trajectory can
+reach the right ``\\boxed{}`` through a broken or degenerate chain of thought.
+With ``reasoning_judge_enable=True`` every CORRECT-band row is additionally sent
+to a remote judge model (``reasoning_judge.py``: scoring prompt, reply parser,
+OpenAI-compatible client) that grades its ``<think>`` block on six process
+defects and charges a capped deduction (``reasoning_judge_max``, default 0.2)
+inside that band, floored at the correct-band floor.  Wrong / abstained rows are
+never judged, so their flat bands cannot move and ``答对 > 放弃 > 答错`` holds;
+the other in-band penalties are compressed by ``penalty_scale`` to make room.
+Judge failures charge 0.  Off by default -- the reward is then byte-identical
+to the behaviour above.
 """
 
 from __future__ import annotations
@@ -118,6 +133,8 @@ from collections.abc import Mapping
 logger = logging.getLogger(__name__)
 
 try:
+    from examples.reasoning_rl.reward import reasoning_judge
+    from examples.reasoning_rl.reward.compute_score import _CORRECT_FLOOR
     from examples.reasoning_rl.reward.compute_score import _extract_boxed
     from examples.reasoning_rl.reward.compute_score import _math_score
     from examples.reasoning_rl.reward.compute_score import _normalise_text
@@ -128,7 +145,9 @@ try:
 except ImportError:
     # Fallback when run as a plain module without the repo on sys.path.
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import reasoning_judge
     from compute_score import (
+        _CORRECT_FLOOR,
         _extract_boxed,
         _math_score,
         _normalise_text,
@@ -773,6 +792,7 @@ def apply_length_penalty(
     domains: dict[str, float] | None = None,
     coef: float = _DEFAULT_LENGTH_PENALTY_COEF,
     max_penalty: float = _DEFAULT_LENGTH_PENALTY_MAX,
+    penalty_scale: float = 1.0,
 ) -> tuple[float, dict[str, float | int]]:
     """Subtract the over-length penalty from a positive score (D33).
 
@@ -780,6 +800,9 @@ def apply_length_penalty(
     carry once the feature is on -- the reward loop takes the key set from the
     FIRST sample of a batch (``reward_loop.py``), so a per-sample key set would
     crash the collation.  ``length_target == 0`` means "no target for this row".
+
+    ``penalty_scale`` (< 1) squeezes this penalty when the reasoning judge is on,
+    so the judge deduction keeps its own room in the correct band.
     """
     length = len(solution_str or "")
     targets = targets or {}
@@ -787,9 +810,10 @@ def apply_length_penalty(
     target = _resolve_length_target(data_source, extra_info, targets, domains)
     coef = max(0.0, float(coef))
     max_penalty = min(max(0.0, float(max_penalty)), _LENGTH_PENALTY_MAX_CAP)
+    scale = min(1.0, max(0.0, float(penalty_scale)))
     penalty = 0.0
     if score > 0.0 and target is not None:
-        penalty = _length_penalty(length, target, coef, max_penalty)
+        penalty = _length_penalty(length, target, coef, max_penalty) * scale
         # ``max_penalty`` is calibrated as points off a FULL-credit row.  A row
         # whose base score is already partial -- IF ``grading_mode="fraction"``
         # (passed / total), or any future graded branch -- must keep its own
@@ -808,6 +832,32 @@ def apply_length_penalty(
 
 
 # ---------------------------------------------------------------------------
+# reasoning judge (process supervision)
+# ---------------------------------------------------------------------------
+
+#: resolved-config cache: the kwargs are identical for every sample of a run, so
+#: the weights / env fallbacks are parsed once per process.
+_JUDGE_CONFIGS: dict[tuple, "reasoning_judge.JudgeConfig"] = {}
+
+
+def _hashable(value):
+    if isinstance(value, Mapping):
+        return json.dumps(value, sort_keys=True, default=str)
+    if isinstance(value, (list, tuple)):
+        return json.dumps(list(value), default=str)
+    return value
+
+
+def _judge_config(**raw) -> "reasoning_judge.JudgeConfig":
+    key = tuple(sorted((name, _hashable(value)) for name, value in raw.items()))
+    config = _JUDGE_CONFIGS.get(key)
+    if config is None:
+        config = reasoning_judge.resolve_config(**raw)
+        _JUDGE_CONFIGS[key] = config
+    return config
+
+
+# ---------------------------------------------------------------------------
 # dispatcher
 # ---------------------------------------------------------------------------
 
@@ -821,6 +871,21 @@ def compute_score(
     length_penalty_targets_path=None,
     length_penalty_coef=None,
     length_penalty_max=None,
+    reasoning_judge_enable=None,
+    reasoning_judge_api_base=None,
+    reasoning_judge_api_key=None,
+    reasoning_judge_model=None,
+    reasoning_judge_max=None,
+    reasoning_judge_weights=None,
+    reasoning_judge_temperature=None,
+    reasoning_judge_max_tokens=None,
+    reasoning_judge_timeout=None,
+    reasoning_judge_max_retries=None,
+    reasoning_judge_concurrency=None,
+    reasoning_judge_enable_thinking=reasoning_judge._UNSET,
+    reasoning_judge_max_question_chars=None,
+    reasoning_judge_max_think_chars=None,
+    reasoning_judge_max_response_chars=None,
     **kwargs,
 ):
     """Route ``halluc_*`` rows to the abstention scorer, everything else to stage 1.
@@ -844,7 +909,37 @@ def compute_score(
     the stage-1 dispatcher.  When targets are configured, every sample returns the
     same aux keys (``length_chars`` / ``length_target`` / ``length_penalty``) or
     the reward-loop batch collation would drop them inconsistently.
+
+    Reasoning judge (``reasoning_judge.py``): ``reasoning_judge_enable`` is the
+    master switch.  When on, a remote judge model grades the ``<think>`` block of
+    every CORRECT-band row and a capped deduction (``reasoning_judge_max``,
+    default 0.2) is taken inside that band, floored at ``_CORRECT_FLOOR``; wrong
+    and abstained rows are never sent to the judge, so their flat bands (and the
+    答对 > 放弃 > 答错 ordering) cannot move.  To give the judge its own room the
+    other in-band penalties (loop / repetition, extra ``\\boxed{}``, response
+    thinking leak, length) are compressed by ``penalty_scale``.  Judge failures
+    charge 0.  Every sample then carries the ``judge_*`` aux keys -- uniform key
+    sets are a hard requirement of the reward-loop collation.
     """
+    judge_config = _judge_config(
+        enable=reasoning_judge_enable,
+        api_base=reasoning_judge_api_base,
+        api_key=reasoning_judge_api_key,
+        model=reasoning_judge_model,
+        max_penalty=reasoning_judge_max,
+        weights=reasoning_judge_weights,
+        temperature=reasoning_judge_temperature,
+        max_tokens=reasoning_judge_max_tokens,
+        timeout=reasoning_judge_timeout,
+        max_retries=reasoning_judge_max_retries,
+        concurrency=reasoning_judge_concurrency,
+        enable_thinking=reasoning_judge_enable_thinking,
+        max_question_chars=reasoning_judge_max_question_chars,
+        max_think_chars=reasoning_judge_max_think_chars,
+        max_response_chars=reasoning_judge_max_response_chars,
+    )
+    scale = reasoning_judge.penalty_scale(judge_config, 1.0 - _CORRECT_FLOOR)
+
     if length_penalty_targets_path:
         targets, domains = _read_length_targets_file(length_penalty_targets_path)
     elif length_penalty_targets is not None:
@@ -854,34 +949,46 @@ def compute_score(
     length_penalty_on = bool(targets or domains)
 
     if not isinstance(data_source, str) or not data_source.startswith(HALLUC_PREFIX):
+        kwargs["penalty_scale"] = scale
         result = _base_compute_score(data_source, solution_str, ground_truth, extra_info, **kwargs)
         payload = dict(result) if isinstance(result, dict) else {"score": float(result)}
     else:
         try:
             score = _repetition_adjusted(
-                solution_str, score_halluc_row(data_source, solution_str, ground_truth, extra_info)
+                solution_str, score_halluc_row(data_source, solution_str, ground_truth, extra_info), scale
             )
         except Exception:
             logger.exception("[halluc] dispatcher crashed for %s; scoring 0", data_source)
-            score = _repetition_adjusted(solution_str, 0.0)
+            score = _repetition_adjusted(solution_str, 0.0, scale)
         payload = {"score": score}
 
-    if not length_penalty_on:
-        return payload
-    try:
-        coef = _DEFAULT_LENGTH_PENALTY_COEF if length_penalty_coef is None else float(length_penalty_coef)
-        max_penalty = _DEFAULT_LENGTH_PENALTY_MAX if length_penalty_max is None else float(length_penalty_max)
-        payload["score"], aux = apply_length_penalty(
-            data_source,
-            extra_info,
-            solution_str,
-            float(payload["score"]),
-            targets=targets,
-            domains=domains,
-            coef=coef,
-            max_penalty=max_penalty,
-        )
-        payload.update(aux)
-    except Exception:
-        logger.exception("[halluc] length penalty crashed for %s; keeping the base score", data_source)
+    if length_penalty_on:
+        try:
+            coef = _DEFAULT_LENGTH_PENALTY_COEF if length_penalty_coef is None else float(length_penalty_coef)
+            max_penalty = _DEFAULT_LENGTH_PENALTY_MAX if length_penalty_max is None else float(length_penalty_max)
+            payload["score"], aux = apply_length_penalty(
+                data_source,
+                extra_info,
+                solution_str,
+                float(payload["score"]),
+                targets=targets,
+                domains=domains,
+                coef=coef,
+                max_penalty=max_penalty,
+                penalty_scale=scale,
+            )
+            payload.update(aux)
+        except Exception:
+            logger.exception("[halluc] length penalty crashed for %s; keeping the base score", data_source)
+
+    if judge_config.enabled:
+        try:
+            payload["score"], judge_aux = reasoning_judge.apply_judge_penalty(
+                judge_config, solution_str, extra_info, float(payload["score"]), _CORRECT_FLOOR
+            )
+            payload.update(judge_aux)
+        except Exception:
+            # Never drop the aux keys: a missing key breaks the batch collation.
+            logger.exception("[judge] crashed for %s; keeping the base score", data_source)
+            payload.update(reasoning_judge.default_aux())
     return payload

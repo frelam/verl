@@ -50,6 +50,14 @@ class NaiveRewardManager(RewardManagerBase):
         rollout_reward_scores = data_item.non_tensor_batch.get("reward_scores", {})
         extra_info["num_turns"] = num_turns
         extra_info["rollout_reward_scores"] = rollout_reward_scores
+        # The problem statement is not part of compute_score's signature, but a judge that
+        # grades the reasoning process cannot tell a real step error from a correct step
+        # without it, so hand it over through extra_info.  Custom reward functions that do
+        # not read the key are unaffected.
+        if "raw_prompt" not in extra_info:
+            raw_prompt = data_item.non_tensor_batch.get("raw_prompt", None)
+            if raw_prompt is not None:
+                extra_info["raw_prompt"] = raw_prompt
 
         response_str = await self.loop.run_in_executor(
             None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
