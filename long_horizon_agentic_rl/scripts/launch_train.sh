@@ -30,6 +30,9 @@ if [[ -f "${CLUSTER_ENV}" ]]; then
     set -a; . "${CLUSTER_ENV}"; set +a
 fi
 : "${UNI_AGENT_ROOT:?需要 UNI_AGENT_ROOT（uni-agent 仓库根）}"
+# render_task_config.py 的宿主路径守卫要求这四个变量都在环境里（未导出就不会比对）。INFRA_ROOT
+# 通常是这里派生出来的，cluster.env 里未必有，所以显式 export。
+export INFRA_ROOT UNI_AGENT_ROOT DATA_DIR RUNTIME_DIR
 # shellcheck source=/dev/null
 . "${INFRA_ROOT}/env/npu_env.sh"
 
@@ -152,6 +155,26 @@ case "${AGENT}" in
     *) echo "ERROR: AGENT 只能是 claude_code / hermes，当前 ${AGENT}" >&2; exit 2 ;;
 esac
 TASK_CONFIG="${ROOT}/configs/$(basename "${template}")"
+
+# sandbox 隔离的占位符必须齐：缺 SANDBOX_NETWORK 的话模板渲染会直接报错（fail-closed），
+# 这里提前给出更明确的提示。
+for v in SANDBOX_NETWORK SANDBOX_PIDS_LIMIT SANDBOX_MEMORY SANDBOX_CPUS SANDBOX_NOFILE; do
+    [ -n "${!v:-}" ] || {
+        echo "ERROR: ${v} 未设置（task config 模板需要它，见 env/cluster.env）" >&2
+        exit 2
+    }
+done
+
+# clean-room runner 必须在**本节点**可导入：runner_fqn 在 Ray worker 里由
+# load_class_from_fqn 解析，而 runtime_env 刻意不设 PYTHONPATH（重复会被 Ray 拒）。
+# 漏了会在 worker 里 ImportError，每个 rollout 都失败。
+python -c "import isolated_runner" 2>/dev/null || {
+    echo "ERROR: 无法 import isolated_runner（clean-room runner）" >&2
+    echo "       ${INFRA_ROOT}/scripts 必须在节点环境的 PYTHONPATH 上。" >&2
+    echo "       每台节点 ray start 之前 source env/npu_env.sh。" >&2
+    exit 1
+}
+
 python "${SCRIPT_DIR}/render_task_config.py" --template "${template}" --out "${TASK_CONFIG}"
 
 # ---------------------------------------------------------------- 数据（多 parquet -> hydra 列表）
@@ -359,7 +382,7 @@ FRAMEWORK=(
     ++actor_rollout_ref.rollout.custom.agent_framework.log_dir="${AGENT_LOG_DIR}"
     ++actor_rollout_ref.rollout.custom.agent_framework.mask_unfinished_episode="${MASK_UNFINISHED_EPISODE}"
     ++actor_rollout_ref.rollout.custom.agent_framework.allowed_request_sampling_param_keys="[temperature,top_p,top_k]"
-    ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.runner_fqn=uni_agent.framework.task_runner.run_task
+    ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.runner_fqn=isolated_runner.run_task_isolated
     ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.dispatch_mode=ray_task
     ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.max_concurrent_sessions="${CONCURRENCY}"
     ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.trajectory_selection="${TRAJECTORY_SELECTION}"
@@ -382,6 +405,9 @@ REWARD=(
     reward.custom_reward_function.path="${INFRA_ROOT}/scripts/efficiency_reward.py"
     reward.custom_reward_function.name=score_with_efficiency_penalty
     ++reward.custom_reward_function.reward_kwargs.efficiency_profile_path="${INFRA_ROOT}/configs/efficiency_penalty.yaml"
+    ++reward.custom_reward_function.reward_kwargs.violation_profile_path="${INFRA_ROOT}/configs/violation_penalty.yaml"
+    # 阶梯与 advantage 界的 fail-closed 校验需要真实组大小：n 变了，C_max_fail 的上限就变。
+    ++reward.custom_reward_function.reward_kwargs.group_size="${N_RESP_PER_PROMPT}"
 )
 
 TRAINER=(

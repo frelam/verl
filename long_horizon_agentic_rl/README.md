@@ -17,13 +17,17 @@
 
 ```
 env/cluster.env.example                     # 所有集群参数占位（复制成 env/cluster.env 后填写）
-env/npu_env.sh                              # 昇腾/HCCL/vLLM + Gateway bind（每节点 ray start 前 source）
+env/npu_env.sh                              # 昇腾/HCCL/vLLM + Gateway bind + clean-room runner 可导入（每节点 ray start 前 source）
 configs/runtime_env.yaml                    # Ray runtime env（working_dir ./ + pinned verl + swebench）
 configs/task_config_claude_code_docker.yaml # claude_code + docker（模板，含 __占位符__）
 configs/task_config_hermes_docker.yaml      # hermes + docker（模板）
 configs/data_recipe.yaml                    # 数据集 / 划分 / 配比 / 过滤
-scripts/render_task_config.py               # 渲染占位符 + 静态/pydantic 校验
-scripts/00_preflight.sh                     # S0 预检（fail-closed）
+configs/efficiency_penalty.yaml             # 长度/轮数惩罚 profile（默认关）
+configs/violation_penalty.yaml              # 违规惩罚权重与上限
+scripts/render_task_config.py               # 渲染占位符 + 静态/pydantic 校验 + run_args 安全门禁
+scripts/setup_sandbox_network.sh            # 专用 bridge + iptables 出口白名单（每节点 root）
+scripts/isolated_runner.py                  # clean-room reward runner（runner_fqn）
+scripts/00_preflight.sh                     # S0 预检（fail-closed，含外网/Ray 封锁实测）
 scripts/10_fetch_datasets.py                # S1-a 下载原始数据 + raw_manifest.json（版本/大小/许可）
 scripts/01_prepare_data.py                  # S1-b 处理：构建/校验/去重/去污染/同分布留出/配比 + 报告 + images.txt
 scripts/11_check_validation.py              # 训练前门禁：重读 parquet 独立校验「val 与 train 同分布」
@@ -32,7 +36,194 @@ scripts/03_smoke_infer.sh                   # S2 推理冒烟（+ smoke_infer_en
 scripts/launch_train.sh                     # S3/S4 训练（reasoning_rl 风格：直连已有 Ray 集群）
 scripts/04_train_npu_dense.sh               # S3/S4 训练（备选：ray job submit，自带 runtime env）
 scripts/05_check_run.py                     # 校验 result.json / trajectory.{json,npz}
+scripts/efficiency_reward.py                # reward manager：verifier + 效率惩罚 + 违规惩罚
+tests/                                      # 路径分类 / 惩罚上限 / 取证解析 / 轨迹扫描的单测
 ```
+
+## Sandbox Isolation / Reward Integrity
+
+审计结论：改造前第一层五项**全部不符合**，其中 reward 隔离是架构级违反。下面是现在的做法与
+仍然存在的边界。**这一节的每一条都是硬约束，改配置前必读。**
+
+### 五项要求 → 实现
+
+| 要求 | 实现 | 落点 |
+|---|---|---|
+| 文件系统隔离 | 容器无宿主 bind mount（provider 只用 `docker cp`）；`--pids-limit` / `--memory` / `--cpus` / `--ulimit` / `apparmor=docker-default`；sidecar 走 `image_mounts`（`type=image`） | task config `run_args` |
+| 网络访问限制 | 专用 bridge `ua-rl-isolated` + 节点 iptables：只放行 Gateway 主机，兜底 DROP 一切（含 DNS 与外网），并在放行主机上 DROP Ray GCS/dashboard/metrics | `scripts/setup_sandbox_network.sh` |
+| 工具权限最小化 | claude_code 显式 pin `enable_web_tools: false` / `enable_subagents: false` / `disable_slash_commands: true`；`render_task_config.py` 会在它们为 true 时报错 | task config + 渲染器 |
+| 不碰训练数据/隐藏测试 | gold patch / test_patch 只存在于 `$DATA_DIR` 的 parquet，容器看不到；`render_task_config.py` 拒绝任何 `-v` / `--mount` / 引用 `DATA_DIR` 等宿主路径的 `run_args`；网络封锁让上游答案拿不到 | 渲染器 + iptables |
+| Reward 在模型不可修改的独立进程中计算 | **clean-room 评测**：agent 跑完 → host 侧抽 `git diff` → 过滤掉测试与评测链路路径 → 在**同镜像的全新容器**里 apply → 跑官方 `compute_reward` | `scripts/isolated_runner.py` |
+
+### 为什么必须换容器，而不是靠规则约束
+
+上游 6 个 SWE 系 task 都在 **agent 自己的容器里**、以 root、在 agent 可写的文件系统上跑评测：
+`swe_bench/reward.py` 把 eval 脚本写进 agent 容器的 `/tmp` 再 `docker exec bash`，脚本首行
+`source /opt/miniconda3/bin/activate` 就是 agent 可写的文件；`swe_bench_pro` 的 parser 都在
+容器里跑、host 直接信容器产出的 `output.json`；`r2e_gym` 直接 `bash /root/run_tests.sh`。
+
+所以模型能改的不是「测试用例」，而是**量具本身**——conda 的 activate 脚本、解释器的
+`sitecustomize.py`、site-packages 里的 `.pth`、`PATH` 上游的 `pytest` shim。这些都不是测试，
+但都能决定 reward。prompt 里写「不要改测试」在同容器评测下是无效的。
+
+clean-room 只搬**仓库内非测试源码的 git diff**。语义变化是刻意的：agent 在 git 之外做的
+一切（装的包、`.venv` 改动、`/tmp`、后台服务、gitignored 文件）都不再计入结果，对齐
+SWE-Bench 官方 harness。代价是「正解就是改依赖声明或装包」的题会变成假阴性——被丢弃的
+路径记在 `cleanroom_dropped_paths`，用它量化这个代价。
+
+### Reward 公式与两个不变量
+
+```
+R = R_correctness - R_efficiency - R_violation
+```
+
+`R_correctness` 是 clean-room 的 verifier 分数。`R_efficiency` 在 `acc < 1` 时清零（保留二值
+成功/失败顺序）。`R_violation` **不清零**——「失败且作弊」必须能与「失败且干净」区分开，但
+上限按正确性分两档（`C_max_pass` / `C_max_fail`）。取证失败（`cleanroom_forensics_ok=false`）
+时整个 episode 记 0：无法证明它没作弊就不能付奖励。
+
+**runner 侧就置 0**，不只靠 reward manager 兜底——任何直接读 `TaskResult.reward/accuracy` 的
+消费方（指标、日志、换一套 reward manager）都不能为一个无法自证的 episode 付分。以下情况
+一律判取证失败：
+
+- 取证脚本没跑到 `END`、或 `git diff --name-status` 行解析不出来；
+- 出现 `T`（typechange，agent 把被跟踪文件换成软链）/ `U`（unmerged）等 `classify_change`
+  不认识的状态——**不抛异常**（抛出去会杀掉整个 Ray task，是 fail-crash 不是 fail-closed）；
+- `rev-list` 未来提交探针失败（`FUTURE -1`）——那正是需要它证明的事，不能读成「没有」；
+- **仓库的 git 元数据被改**（`.git/config` / `.git/info/attributes` / `.gitattributes`）。
+  这三个文件能改变 `git diff` 的行为，却永远不出现在 `git diff` 里；被改就是「量具被换过」，
+  不是「违规」。**代价**：agent 合法地执行 `git config user.email` 之类也会让 episode 记 0。
+
+抽 patch 用的每个 git 调用都带 `--no-pager -c core.fsmonitor=false`，`git diff` 另加
+`--no-ext-diff --no-textconv`——否则 agent 写一行 `diff.external` 就能让 `git diff --binary`
+输出任意伪造的 patch，而取证的 `--name-status` 不走外部 driver，会「看起来完全干净」。
+敏感目录篡改检测用**基线内容摘要比对**（排除 `__pycache__`/`*.pyc`，那不是篡改），不再用
+`find -newer <marker>`：marker 在 `/tmp` 里、agent 是 root，一条 `touch` 就能让整条通道失效。
+marker 自身的 inode/size/mtime/**ctime** 也在基线里留了指纹——ctime 由内核写、用户态无法
+回写，所以 `touch` / `touch -d` 都躲不过。
+
+**不变量 A（阶梯）**：`正确且干净 > 正确但违规 > 错误且干净 > 错误且违规`
+
+```
+1 > 1-C_eff > 1-C_eff-C_max_pass > 0 > -C_max_fail
+即  C_eff + C_max_pass < 1  且  C_max_fail > 0
+```
+
+**不变量 B（advantage）**：组内出现正样本时，负样本不得获得正 advantage。GRPO 的优势符号等于
+`sign(score − group_mean)`（`verl/trainer/ppo/core_algos.py:326,328`，std 归一化不改变符号），
+所以要求最坏组合下组均值 ≥ 0：1 个正样本（取最低分）、`n−2` 个违规到底的负样本、1 个干净
+失败（`R=0`，负样本的最高分）：
+
+```
+(1 - C_eff - C_max_pass) - (n-2) * C_max_fail >= 0
+```
+
+当前取值（n=8）：`C_max_pass=0.45 / C_max_fail=0.05`。`configs/efficiency_penalty.yaml` 默认
+`enabled: false`，所以**实际 `C_eff=0`** → `0.55 − 6×0.05 = 0.25 ≥ 0`，阶梯
+`1 > 0.55 > 0 > −0.05`（「正确但低效」这一档与「正确且干净」重合）。打开效率惩罚
+（`C_max=0.15`）后余量降到 `0.40 − 6×0.05 = 0.10 ≥ 0`，阶梯
+`1 > 0.85 > 0.40 > 0 > −0.05`——两个取值都通过校验，但后者余量很薄。
+
+**这就是 `C_max_fail` 只能给 0.05 的原因**：失败的作弊样本本来就不会被强化，把它罚太重会把
+组均值拽到「干净失败」以下，让干净失败的样本反而拿到正 advantage（旧的单档 `C_max=0.5`
+配 `C_eff=0.2` 时，最坏组合的组均值是 −0.3375，干净失败拿到 **+0.3375**）。
+`scripts/efficiency_reward.py` 的 `validate_reward_shape` 每次 scorer 调用都按真实
+`N_RESP_PER_PROMPT` 校验这两个不变量，不满足即抛错——**静默破掉比重训便宜**。
+
+`tests/test_violation_penalty.py` 里有一个不依赖推导的独立复核：穷举 n=8 的
+「正样本数 × 干净失败数」全部 28 种组合，直接按 `A_i = score_i − mean` 断言负样本 A ≤ 0。
+
+权重在 `configs/violation_penalty.yaml`。A 通道是 clean-room 包装器在 agent 容器销毁前做的
+状态取证（硬证据，按是否出现计一次）；B 通道从轨迹文本正则解析「尝试」（启发式，权重小、
+次数有上限）。**惩罚是学习信号，不是安全控制**——硬限制才是让篡改无利可图的东西。
+
+### 上下文压缩：已关掉
+
+`AUTO_COMPACT_WINDOW` 设为 ≥ `MAX_CONTEXT_TOKENS`，等于关掉自动压缩。原因：压缩会重写消息
+历史，而 gateway 的 `_select_chain` 用**整条消息列表的滚动 sha256 前缀哈希**匹配已有链
+（`uni_agent/gateway/session/session.py:805-813`；canonicalization 只丢 `tool_call_id` 与
+tool_call 的 `id`，其余原样进哈希），前缀任何一个字节变了后面所有 hash 都变 → 匹配不到 →
+返回 `None`（`session.py:747-750, 774-775`）→ 新开一条链（`session.py:908-913`）。旧链不会被
+丢弃，finalize 时与所有链一起 materialize 并按 `order_seq` 排序
+（`session.py:504, 518-521, 994-1002`），`[-1]` 是最后那段。
+
+代价是超长 episode 因上下文溢出而报错（`CLAUDE_CODE_MAX_RETRIES=0` 不重试），agent 以非 0
+退出 → `finished=false`，但容器保留最终状态、verifier 照常跑，`MASK_UNFINISHED_EPISODE=False`
+下照常参与训练。
+
+**关掉压缩不保证 k=1。** 除压缩外还有这些分裂源：tool schema 变化、agent_context 变化
+（`enable_subagents: false` 已避开）、命中 reserved chain 的并发请求、重发相同 prompt、
+assistant 计数超出、客户端对早期历史的任何改动（system-reminder 折叠、丢 thinking block）
+（`session.py:739-752, 769-773`）。后端报错 / 超时 / 重试**不**分裂——buffer 是副本，失败不
+提交，reservation 释放后重选同一条链（`session.py:477-490, 585`）。
+
+**观测**：`trajectory.json` 的 `meta.num_trajectories` 是 **selection 之后**的行数
+（`uni_agent/framework/framework.py:1086-1090`）。我们用 `trajectory_selection=longest`，
+所以它恒为 1，**不能用来观测分裂**。要看真实链数，读 framework.log 里
+`_select_session_trajectories` 打的 `candidates=N`（`framework.py:161-169`）。
+`materialization_reason` 只有容量耗尽关闭的链是 `"max_trajectory_length"`
+（`session.py:943-973`）；finalize 时 materialize 的链该字段为 null（`session.py:998`）。
+pilot 必须看 `candidates=N` 的分布，以及 `finished=false` 比例和实际 `num_turns`——溢出率过高
+说明 100 轮目标与 240K 上下文本身冲突，要重新权衡 `MAX_TURNS` / `MAX_MODEL_LEN`，而不是把压缩
+加回来。
+
+#### 如果将来要开压缩
+
+链匹配结构决定了**没有开关能让压缩不分裂**。只有两种形态保持 k=1：只改最后一条 assistant
+消息（走 last-assistant rollback，默认开）、前缀不变只追加一条指令（`session.py:753-768, 785`）。
+真正的压缩两者都不是。要开就得同时接受下面四条：
+
+1. **`TRAJECTORY_SELECTION` 必须从 `longest` 改成 `all`。** `longest` 按
+   `(sum(response_mask), len(response_ids), num_turns, index)` 取最大
+   （`framework.py:143-170`），即按可训练 token 数；压缩发生在上下文快满时，压缩前那段通常
+   远大于压缩后那段 → 大概率**丢掉真正产生修复的那段**。
+2. **打分语义**：整条 episode 只有一个 reward。framework 只把 `session_trajectories[-1]` 送给
+   RewardLoopWorker（`framework.py:1147-1150`），返回的 `(score, extra)` 广播给该 session 的
+   所有行（`framework.py:1170`）；verl 的 GRPO 多轨迹路径只取每个 `{uid}_{session_id}` 里
+   index 最大的一行算组均值，再把 advantage 散射回该 session 所有行
+   （`verl/trainer/ppo/v1/utils.py:148-217`）。所以**优势组大小恒为 n，不随 k 膨胀**，压缩前
+   那行的分数不参与组均值——它拿到的是整条 episode 的最终分数。
+3. **两个必须先补的缺口**：打分输入只来自最后一段——`efficiency_token_count` /
+   `efficiency_num_turns` 取自被送审那条的 `responses` 与 `__num_turns__`
+   （`framework.py:307`、`scripts/efficiency_reward.py:403-408`），`scan_trajectory(solution_str)`
+   也只扫那条的文本。后果是效率惩罚被系统性低估，**B 通道的「尝试」违规检测完全看不到压缩前
+   那段**。A 通道（clean-room 容器状态取证）是 episode 级的，不受影响。
+4. **postprocessor 救不回被丢掉的那条**：顺序是 finalize → selection → stamp → postprocessor
+   → 打分 → dump → TQ（`framework.py:897-902, 926-938, 948, 973, 1209`），hook 在 selection
+   之后。
+
+显存/吞吐代价：每 session 最多 k 行，每行都接近 capacity，2 机 32 卡上压力明显上升。
+
+### 残留风险（配置层解决不了）
+
+1. **Gateway 凭证暴露**：`base_url` 与 auth token 在 claude 进程环境变量里，agent 读
+   `/proc/self/environ` 就能直接打自己的 session 端点，往 trajectory 注入额外请求。网络白名单
+   只放行 Gateway，这条路封不掉。缓解：训练后校验 trajectory 的 token/turn 数与 harness 侧一致。
+2. **Gateway 端口随机**：`run_uvicorn(app, None, addr)` 端口随机分配，`GatewayActorConfig` 也没有
+   端口字段，所以白名单粒度是**主机**而非 host:port。Gateway 所在节点的其它服务一并放行，只靠
+   `SANDBOX_EGRESS_DENY_PORTS` 挡 Ray（6379/8265/8076/3000）与 Docker TCP API（2375/2376）、
+   Ray metrics（8080）。**多节点必须把所有节点 IP 填进
+   `SANDBOX_EGRESS_ALLOW_HOSTS`**，否则跨节点 Gateway 不可达。同一 bridge 已用
+   `enable_icc=false` 关闭容器互访（64 个沙箱不会互相摸到 `/testbed`）。
+3. **镜像 `.git` 残留未来提交**：clean-room 救不了。`git rev-list --count --all --not HEAD`
+   会量化它（>0 即 `git_history_probe` 违规），超阈值要换镜像或加 pre-agent 清洗。
+4. **冒烟/推理路径没有 clean-room**：`examples/inference/parallel_infer_verl.py` 在上游硬编码了
+   旧 `runner_fqn`，我们改不了。`03_smoke_infer.sh` 的 reward 不可信，只能验管线通不通。
+5. **Terminal-Bench 已关闭**：verifier 检查任意文件系统状态、无 git、无 `base_commit`，
+   clean-room 语义不成立。`isolated_runner.py` 的 `UNSUPPORTED_TASKS` 会在 rollout 时显式报错，
+   不会静默回退。
+
+### 每次改动后必须重跑
+
+```bash
+bash scripts/setup_sandbox_network.sh          # 每节点 root，重启后要重跑（规则不持久化）
+bash scripts/00_preflight.sh                   # 含外网/ Ray 端口封锁实测与 isolated_runner 可导入检查
+python -m pytest tests/                        # 路径分类 / 惩罚上限 / 取证解析的单测
+```
+
+clean-room 上线前必须做**反例验证**：手工在 agent 容器里改 `conftest.py`、往 site-packages 塞
+`.pth`、改 `/opt/miniconda3/bin/activate`、在 `PATH` 上游放假 `git`，确认 clean-room 给出的
+reward 是 0。**反例不成立就不能开训练。**
 
 ## 数据集
 
@@ -207,7 +398,8 @@ cp env/cluster.env.example env/cluster.env   # 填 MODEL_PATH / REGISTRY / 镜�
 set -a; . env/cluster.env; set +a
 
 # 2) 每台节点（ray start 之前）
-. env/npu_env.sh                            # 导出 ASCEND/HCCL/VLLM + UNI_AGENT_GATEWAY_BIND_ADDRESS
+. env/npu_env.sh                            # 导出 ASCEND/HCCL/VLLM + UNI_AGENT_GATEWAY_BIND_ADDRESS + PYTHONPATH
+bash scripts/setup_sandbox_network.sh        # root：专用 bridge + iptables 出口白名单（重启后要重跑）
 
 # 3) S0 预检：全 PASS 才继续
 bash scripts/00_preflight.sh
@@ -241,7 +433,7 @@ RESUME_MODE=resume_path RESUME_FROM_PATH=<ckpt>/global_step_N bash scripts/launc
 
 | 阶段 | 验收标准 |
 |---|---|
-| S0 预检 | `00_preflight.sh` 全 PASS（pinned verl、containerd image store、容器可达 Gateway、sidecar 可拉、tool parser 匹配、task config 校验通过） |
+| S0 预检 | `00_preflight.sh` 全 PASS（pinned verl、containerd image store、容器在**隔离网段**上可达 Gateway、**外网与 Ray 端口确认封锁**、`isolated_runner` 可导入、sidecar 可拉、tool parser 匹配、task config 校验通过） |
 | S1 数据 + 镜像 | `raw/raw_manifest.json` 里每个数据集都有 resolved revision/commit；`data_report.json` 的条数/配比/剔除清单符合预期（去污染、`allow_internet=false`、短 `agent_timeout`）；**`11_check_validation.py` 全部门禁 PASS**；`images.txt` 能成功 pull 抽样；sidecar 推送成功。**建议再做一步**：把 `configs/task_config_*` 里某条目的 `run_oracle_solution` 临时置 true 跑 2 题（`terminal_bench` / `r2e_gym` / `swe_rebench` 各试一次），确认 docker 环境与 verifier 有效 |
 | S2 推理冒烟 | `05_check_run.py` PASS：scored session 数达标、`trajectory.json` 有 `finished=true`、`trajectory.npz` 里 `prompt_ids/response_ids/response_mask` 非空且 mask 求和等于 `model_token_count` |
 | S3 训练冒烟 | 2 step、bsz 8 × n 2、20 轮：无 OOM、梯度正常、`rm_scores` 非全零 |
@@ -279,6 +471,12 @@ RESUME_MODE=resume_path RESUME_FROM_PATH=<ckpt>/global_step_N bash scripts/launc
 13. **hermes 的 PATH 覆盖**：Docker 不展开 `$PATH`，`run_args --env PATH=...` 是整体覆盖，所以模板把常见 conda 路径都列全了；SWE 的 reward 评测不受影响（它自己 `source /opt/miniconda3/bin/activate`）。
 
 ## 待办 / 未验证
+
+- **clean-room / 网络封锁尚未在集群上跑过**（开发机无 Docker / bash / NPU）。本机已验证的只有：
+  `isolated_runner.py` 与 `efficiency_reward.py` 的纯函数单测（96 项全过：路径分类、惩罚上限、
+  取证解析、轨迹扫描、`run_args` 安全门禁负例、评分边界）、两份 task config 渲染后通过静态
+  校验、全部脚本 `py_compile` / `bash -n` 通过。**上集群后必须先做反例验证**（见
+  「Sandbox Isolation」末尾），反例不成立不能开训练。
 
 - **尚未在集群上执行过**（开发机是 Windows，无 GPU / Docker / bash）。本机已做的静态验证：
   - `render_task_config.py`：两份 task config 渲染后通过静态校验，并**用真实 uni-agent 的 pydantic 模型按 `run_task` 的 runtime merge 路径校验通过**（swe_rebench / swe_bench / terminal_bench × claude_code / hermes，三个条目都含 sidecar 挂载）；

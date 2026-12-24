@@ -30,10 +30,32 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
+      run_args: &sandbox_run_args
+        # 网络：必须落在隔离网段上（scripts/setup_sandbox_network.sh 建的专用 bridge）。
+        # 不设 = docker default bridge = 完整外网，模型可以 git fetch 上游拿真答案。
+        - "--network"
+        - "__SANDBOX_NETWORK__"
+        # 资源上限：防止单个 episode 打爆节点、影响同节点其它 sandbox。
+        - "--pids-limit"
+        - "__SANDBOX_PIDS_LIMIT__"
+        - "--memory"
+        - "__SANDBOX_MEMORY__"
+        - "--cpus"
+        - "__SANDBOX_CPUS__"
+        - "--ulimit"
+        - "nofile=__SANDBOX_NOFILE__"
+        - "--security-opt"
+        - "apparmor=docker-default"
   agent:
     name: claude_code
     max_turns: __MAX_TURNS__
     run_timeout: __AGENT_RUN_TIMEOUT__
+    # 显式 pin（上游默认值已是这样，但意图要可见）：黑盒 harness 固定
+    # --permission-mode bypassPermissions，所有工具自动放行，所以这里能关的都要关。
+    # 网络另有 iptables 白名单兜底；这两层是独立的。
+    enable_web_tools: false
+    enable_subagents: false
+    disable_slash_commands: true
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
@@ -64,10 +86,17 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
+      run_args: *sandbox_run_args
   agent:
     name: claude_code
     max_turns: __MAX_TURNS__
     run_timeout: __AGENT_RUN_TIMEOUT__
+    # 显式 pin（上游默认值已是这样，但意图要可见）：黑盒 harness 固定
+    # --permission-mode bypassPermissions，所有工具自动放行，所以这里能关的都要关。
+    # 网络另有 iptables 白名单兜底；这两层是独立的。
+    enable_web_tools: false
+    enable_subagents: false
+    disable_slash_commands: true
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
@@ -90,6 +119,7 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
+      run_args: *sandbox_run_args
     # image_map:
     #   - from: "<公网镜像前缀>/**"
     #     to: "__REGISTRY__/terminal-bench/**"
@@ -97,11 +127,22 @@
     name: claude_code
     max_turns: __MAX_TURNS__
     run_timeout: __AGENT_RUN_TIMEOUT__
+    # 显式 pin（上游默认值已是这样，但意图要可见）：黑盒 harness 固定
+    # --permission-mode bypassPermissions，所有工具自动放行，所以这里能关的都要关。
+    # 网络另有 iptables 白名单兜底；这两层是独立的。
+    enable_web_tools: false
+    enable_subagents: false
+    disable_slash_commands: true
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
 
-# R2E-Gym：镜像 namanjain12/<repo>_final:<commit>；task 会把 held-out 测试从镜像里暂存再删除。
+# R2E-Gym：镜像 namanjain12/<repo>_final:<commit>。
+# 注意：上游 task 的 _SETUP_SCRIPT 只是把 held-out 测试 **mv** 到 /root/r2e_tests、
+# /root/run_tests.sh 并留软链（uni_agent/tasks/r2e_gym/task.py:29-55），**不是删除**——
+# agent 阶段它们在容器里可读可写。「hidden」只是相对仓库路径而言。
+# 真正的隔离由 clean-room 评测提供：评测跑在 agent 没碰过的容器里，且
+# scripts/isolated_runner.py 会比对 /root/r2e_tests 与 /root/run_tests.sh 的校验和。
 # 不要覆盖 PATH（R2E 镜像自带环境，reward 侧用镜像里的 run_tests.sh）。
 - name: r2e_gym
   sandbox:
@@ -119,10 +160,17 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
+      run_args: *sandbox_run_args
   agent:
     name: claude_code
     max_turns: __MAX_TURNS__
     run_timeout: __AGENT_RUN_TIMEOUT__
+    # 显式 pin（上游默认值已是这样，但意图要可见）：黑盒 harness 固定
+    # --permission-mode bypassPermissions，所有工具自动放行，所以这里能关的都要关。
+    # 网络另有 iptables 白名单兜底；这两层是独立的。
+    enable_web_tools: false
+    enable_subagents: false
+    disable_slash_commands: true
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
@@ -155,10 +203,17 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
+      run_args: *sandbox_run_args
   agent:
     name: claude_code
     max_turns: __MAX_TURNS__
     run_timeout: __AGENT_RUN_TIMEOUT__
+    # 显式 pin（上游默认值已是这样，但意图要可见）：黑盒 harness 固定
+    # --permission-mode bypassPermissions，所有工具自动放行，所以这里能关的都要关。
+    # 网络另有 iptables 白名单兜底；这两层是独立的。
+    enable_web_tools: false
+    enable_subagents: false
+    disable_slash_commands: true
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
@@ -182,10 +237,17 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
+      run_args: *sandbox_run_args
   agent:
     name: claude_code
     max_turns: __MAX_TURNS__
     run_timeout: __AGENT_RUN_TIMEOUT__
+    # 显式 pin（上游默认值已是这样，但意图要可见）：黑盒 harness 固定
+    # --permission-mode bypassPermissions，所有工具自动放行，所以这里能关的都要关。
+    # 网络另有 iptables 白名单兜底；这两层是独立的。
+    enable_web_tools: false
+    enable_subagents: false
+    disable_slash_commands: true
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"

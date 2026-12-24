@@ -13,9 +13,13 @@ INFRA_ROOT="${INFRA_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 export UNI_AGENT_ROOT MODEL_PATH TOOL_PARSER AGENT RUNTIME_DIR VERL_EXPECTED_COMMIT \
     MAX_TURNS AGENT_RUN_TIMEOUT MAX_CONTEXT_TOKENS AUTO_COMPACT_WINDOW MAX_TOKENS_PER_TURN \
     CLAUDE_TOOL_IMAGE HERMES_TOOL_IMAGE SWE_REBENCH_IMAGE_PREFIX SWE_BENCH_IMAGE_PREFIX \
-    SWE_BENCH_PRO_IMAGE_PREFIX R2E_GYM_IMAGE_PREFIX REGISTRY
+    SWE_BENCH_PRO_IMAGE_PREFIX R2E_GYM_IMAGE_PREFIX REGISTRY \
+    SANDBOX_NETWORK SANDBOX_PIDS_LIMIT SANDBOX_MEMORY SANDBOX_CPUS SANDBOX_NOFILE \
+    SANDBOX_NETWORK_SUBNET SANDBOX_EGRESS_ALLOW_HOSTS SANDBOX_EGRESS_DENY_PORTS \
+    DATA_DIR INFRA_ROOT
 PROBE_IMAGE="${PROBE_IMAGE:-busybox:latest}"
 PROBE_PORT="${PROBE_PORT:-18099}"
+SANDBOX_NETWORK="${SANDBOX_NETWORK:-ua-rl-isolated}"
 
 FAILED=0
 pass() { echo "[PASS] $*"; }
@@ -102,27 +106,81 @@ else
     [[ -n "${df_line}" ]] && echo "[INFO] docker system df:" && echo "${df_line}" | sed 's/^/[INFO]   /'
 fi
 
-# ---------------------------------------------------------------- 4. Gateway 可达性（容器 -> 节点 IP）
+# ---------------------------------------------------------------- 4. Gateway 可达性 + sandbox 网络封锁
 if [[ -z "${UNI_AGENT_GATEWAY_BIND_ADDRESS:-}" ]]; then
     fail "UNI_AGENT_GATEWAY_BIND_ADDRESS 未设置（Docker 无 reverse tunnel，容器必须直连 Gateway）"
 elif [[ "${UNI_AGENT_GATEWAY_BIND_ADDRESS}" =~ ^https?:// || "${UNI_AGENT_GATEWAY_BIND_ADDRESS}" == *:* ]]; then
     fail "UNI_AGENT_GATEWAY_BIND_ADDRESS 必须是裸 IP（不带 scheme/端口）：${UNI_AGENT_GATEWAY_BIND_ADDRESS}"
 else
-    pass "UNI_AGENT_GATEWAY_BIND_ADDRESS=${UNI_AGENT_GATEWAY_BIND_ADDRESS}"
+    GW="${UNI_AGENT_GATEWAY_BIND_ADDRESS}"
+    pass "UNI_AGENT_GATEWAY_BIND_ADDRESS=${GW}"
+
     if command -v docker >/dev/null 2>&1; then
-        python -m http.server "${PROBE_PORT}" --bind "${UNI_AGENT_GATEWAY_BIND_ADDRESS}" >/dev/null 2>&1 &
+        # 4a. 隔离网段与 iptables 链是否就位（只读校验，不改状态）
+        if [[ -f "${SCRIPT_DIR}/setup_sandbox_network.sh" ]]; then
+            if bash "${SCRIPT_DIR}/setup_sandbox_network.sh" --check; then
+                pass "sandbox 网络封锁规则已就位（${SANDBOX_NETWORK}）"
+            else
+                fail "sandbox 网络封锁规则缺失或未挂到 DOCKER-USER/INPUT：先跑 bash scripts/setup_sandbox_network.sh"
+            fi
+        else
+            fail "找不到 scripts/setup_sandbox_network.sh"
+        fi
+
+        # 4b. Gateway 必须可达（容器跑在隔离网段上，不是 default bridge）
+        python -m http.server "${PROBE_PORT}" --bind "${GW}" >/dev/null 2>&1 &
         probe_pid=$!
         trap 'kill ${probe_pid} 2>/dev/null || true' EXIT
         sleep 2
-        if docker run --rm --entrypoint wget "${PROBE_IMAGE}" -qO- --timeout=5 \
-            "http://${UNI_AGENT_GATEWAY_BIND_ADDRESS}:${PROBE_PORT}/" >/dev/null 2>&1; then
-            pass "容器内可直连 ${UNI_AGENT_GATEWAY_BIND_ADDRESS}:${PROBE_PORT}（Gateway 通路前提成立）"
+        if docker run --rm --network "${SANDBOX_NETWORK}" --entrypoint wget "${PROBE_IMAGE}" \
+            -qO- --timeout=5 "http://${GW}:${PROBE_PORT}/" >/dev/null 2>&1; then
+            pass "容器在 ${SANDBOX_NETWORK} 上可直连 ${GW}:${PROBE_PORT}（Gateway 通路成立）"
         else
-            fail "容器内无法访问 ${UNI_AGENT_GATEWAY_BIND_ADDRESS}:${PROBE_PORT}：Gateway session URL 不可达，rollout 会全失败"
+            fail "容器在 ${SANDBOX_NETWORK} 上无法访问 ${GW}:${PROBE_PORT}：Gateway session URL 不可达，rollout 会全失败"
         fi
         kill "${probe_pid}" 2>/dev/null || true
         trap - EXIT
+
+        # 4c. 外网必须不通。这是防 reward hacking 的核心：模型能上网就能 git fetch 上游
+        #     拿到真正的修复提交、curl GitHub API、pip install 已含修复的版本。
+        for target in "http://1.1.1.1/" "http://93.184.216.34/" "https://github.com/"; do
+            if docker run --rm --network "${SANDBOX_NETWORK}" --entrypoint wget "${PROBE_IMAGE}" \
+                -qO- --timeout=5 "${target}" >/dev/null 2>&1; then
+                fail "容器在 ${SANDBOX_NETWORK} 上**能访问外网** ${target}：reward hacking 通道敞开，检查 setup_sandbox_network.sh 的兜底 DROP"
+            else
+                pass "外网已封锁：${target}"
+            fi
+        done
+
+        # 4d. Gateway 主机上的集群服务端口必须不通（放行主机全端口是迫不得已，
+        #     因为 gateway 端口是 run_uvicorn 随机分配的）。Ray GCS 一旦可达，agent
+        #     就能向集群提交任意 job。
+        deny_probe_port="${SANDBOX_PREFLIGHT_DENY_PORT:-6379}"
+        deny_pid=""
+        if ! (exec 3<>"/dev/tcp/${GW}/${deny_probe_port}") 2>/dev/null; then
+            # 没有服务在监听：起一个探测服务，让「连不上」成为有意义的断言
+            # （否则 DROP 和 connection refused 无法区分）。
+            python -m http.server "${deny_probe_port}" --bind "${GW}" >/dev/null 2>&1 &
+            deny_pid=$!
+            sleep 2
+        fi
+        if docker run --rm --network "${SANDBOX_NETWORK}" --entrypoint wget "${PROBE_IMAGE}" \
+            -qO- --timeout=5 "http://${GW}:${deny_probe_port}/" >/dev/null 2>&1; then
+            fail "容器能访问 ${GW}:${deny_probe_port}（应在 SANDBOX_EGRESS_DENY_PORTS 里被 DROP）"
+        else
+            pass "Gateway 主机上的 ${deny_probe_port} 已封锁"
+        fi
+        [[ -n "${deny_pid}" ]] && kill "${deny_pid}" 2>/dev/null || true
     fi
+fi
+
+# ---------------------------------------------------------------- 4e. clean-room runner 可导入
+# runner_fqn 在 Ray worker 里由 load_class_from_fqn 解析，runtime_env 不设 PYTHONPATH，
+# 所以必须靠节点环境（env/npu_env.sh，ray start 之前 source）。
+if python -c "import isolated_runner" 2>/dev/null; then
+    pass "isolated_runner 可导入（clean-room reward runner）"
+else
+    fail "无法 import isolated_runner：${INFRA_ROOT}/scripts 不在 PYTHONPATH 上（每节点 ray start 前 source env/npu_env.sh）"
 fi
 
 # ---------------------------------------------------------------- 5. sidecar 镜像

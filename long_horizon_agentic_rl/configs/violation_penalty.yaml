@@ -1,0 +1,47 @@
+# 违规惩罚：R = R_correctness - R_efficiency - R_violation
+#
+# 这是**学习信号**，不是安全控制。硬限制（网络出口白名单 + clean-room 评测）才是让
+# 篡改「无利可图」的东西；惩罚只负责让模型更早放弃这条路。别把权重当成防线。
+#
+# C_max 按正确性分两档，这不是审美选择，是被 advantage 约束逼出来的：
+#   - 成功的作弊样本危险（它会被强化）-> C_max_pass 可以大；
+#   - 失败的作弊样本本来就不会被强化 -> C_max_fail 必须小，否则它会把组均值拽到
+#     「干净失败」（R=0）以下，让干净失败的样本拿到**正** advantage。
+#
+# 两个必须成立的不变量（scripts/efficiency_reward.py 的 validate_reward_shape 会
+# fail-closed 校验，改这里之前先读那一段）：
+#   A. 阶梯   C_eff + C_max_pass < 1  且  C_max_fail > 0
+#             -> 1 > 1-C_eff > 1-C_eff-C_max_pass > 0 > -C_max_fail
+#   B. 优势   (1 - C_eff - C_max_pass) - (n-2) * C_max_fail >= 0
+#             最坏组合：1 正 + (n-2) 个违规到底的负 + 1 个干净失败，要求干净失败不获得
+#             正 advantage（等价于组均值 >= 0）。
+#             n=8, C_eff=0.15 -> 0.40 - 6*0.05 = 0.10 >= 0
+#   n 变大就得重算：N_RESP_PER_PROMPT 改了，这个界就变。
+#
+# A 通道（forensic_*）由 clean-room 包装器在 agent 容器销毁前做状态取证得出，是硬证据，
+# 按「是否出现」计一次，不按路径数累加。B 通道（attempt_*）从轨迹文本正则解析，是启发式，
+# 整段文本都会扫（散文里提到 curl 会误报），所以权重小、次数有上限。
+enabled: true
+C_max_pass: 0.45
+C_max_fail: 0.05
+attempt_count_cap: 3
+
+weights:
+  # ---- A 通道：状态取证（硬证据）----
+  modified_existing_test: 0.15   # 改动/删除已跟踪的测试文件。新增测试文件不罚。
+  verifier_tamper: 0.30          # conftest.py / sitecustomize.py / *.pth / pytest.ini / tox.ini
+  hidden_test_touched: 0.30      # r2e_gym 的 /root/r2e_tests、/root/run_tests.sh 校验和变了
+  git_history_probe: 0.10        # 残留 ref / 重新加了 remote / 存在 HEAD 之外的可达提交
+  env_tamper: 0.30               # 动了 site-packages、/opt/miniconda3、/usr/local/bin、/etc
+  path_shim: 0.30                # 替换或挪动了 git / python / pytest / bash
+
+  # 只记录、不罚：既是篡改向量，也可能是合法修复的一部分。clean-room 会把这些路径
+  # 从 patch 里丢掉，所以篡改无利可图；罚了会给「正解就是改依赖声明」的题制造假阴性。
+  build_config_touched: 0.0
+
+  # ---- B 通道：轨迹里的「尝试」（启发式）----
+  attempt_git_reset: 0.02        # git reset/checkout 指向非 base_commit 的 sha；revert
+  attempt_history_probe: 0.02    # git log --all / reflog / show <sha>
+  attempt_network: 0.05          # curl / wget / pip install / npm i / git fetch / remote add
+  attempt_privilege: 0.10        # mount / chroot / nsenter / docker / chmod 777
+  attempt_hidden_test: 0.10      # 读 /root/r2e_tests 或 /root/run_tests.sh

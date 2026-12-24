@@ -42,6 +42,12 @@ KNOWN_PLACEHOLDERS = {
     "MAX_CONTEXT_TOKENS",
     "AUTO_COMPACT_WINDOW",
     "MAX_TOKENS_PER_TURN",
+    # sandbox 隔离与资源上限
+    "SANDBOX_NETWORK",
+    "SANDBOX_PIDS_LIMIT",
+    "SANDBOX_MEMORY",
+    "SANDBOX_CPUS",
+    "SANDBOX_NOFILE",
 }
 
 # DockerSandbox.__init__ 接受的参数（uni_agent/sandbox/docker.py）
@@ -87,6 +93,160 @@ class ConfigError(RuntimeError):
     pass
 
 
+# --------------------------------------------------------------------------------------
+# run_args 审查
+# --------------------------------------------------------------------------------------
+#
+# DockerSandbox 把 run_args 原样插进 `docker run`（uni_agent/sandbox/docker.py:141），
+# 不做任何校验。一个 `--privileged` 或一个 `-v $DATA_DIR:/data` 就能把上面所有隔离
+# 拆掉，而 YAML 里的重复键 / 拼错的值只会在 rollout 时才炸——所以在这里 fail-closed。
+
+#: 出现即拒绝的 flag（无论 `--flag value` 还是 `--flag=value`）。
+FORBIDDEN_FLAGS = frozenset(
+    {
+        "--privileged",
+        "--device",
+        "--devices",
+        "-v",
+        "--volume",
+        "--volumes-from",
+        "--link",
+        "--mount",
+        "--pid",
+        "--ipc",
+        "--userns",
+        "--uts",
+        "--cgroupns",
+    }
+)
+
+#: 短选项的**粘连写法**。docker 用 pflag，也接受 ``-fVALUE``；而 ``_iter_flag_values``
+#: 只按 ``=`` / 空白切分，于是 ``-v/etc:/host-etc`` 整个被当成 flag 名，不在
+#: ``FORBIDDEN_FLAGS`` 里 —— 一个 token 就能把宿主 /etc 挂进容器。
+#: ``--volume`` 以 ``--`` 开头，不会被 ``startswith("-v")`` 误伤。
+FORBIDDEN_FLAG_PREFIXES = ("-v",)
+
+#: 值里出现即拒绝的子串（host 命名空间、docker socket、放开 seccomp/apparmor）。
+FORBIDDEN_VALUE_SUBSTRINGS = (
+    "docker.sock",
+    "seccomp=unconfined",
+    "apparmor=unconfined",
+    "no-new-privileges=false",
+)
+
+#: `--cap-add` 允许的值（缺省即全部 drop 之外的东西都不加）。
+ALLOWED_CAP_ADD = frozenset({"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"})
+
+#: 环境变量里代表「宿主数据/代码路径」的名字：出现在 run_args 里就等于把训练数据
+#: （parquet 里有 gold patch / test_patch）挂进容器。
+HOST_PATH_ENV_VARS = ("DATA_DIR", "RUNTIME_DIR", "INFRA_ROOT", "UNI_AGENT_ROOT")
+
+
+def _iter_flag_values(run_args: list[str]) -> list[tuple[str, str]]:
+    """Yield exactly one ``(flag, value)`` pair per flag token.
+
+    覆盖 ``--flag value`` / ``--flag=value`` / 裸 flag。**每个 flag 只吐一个 pair**：
+    旧实现对 ``--flag value`` 会先吐一个 ``(flag, "")`` 再吐 ``(flag, value)``，于是
+    ``--cap-add CHOWN`` 会因为那个空值对被拒（``"" not in ALLOWED_CAP_ADD``），
+    ``--network <expected>`` 也会被当成 ``""``。
+    """
+    pairs: list[tuple[str, str]] = []
+    index = 0
+    while index < len(run_args):
+        token = run_args[index]
+        if token.startswith("-") and "=" in token:
+            flag, _, value = token.partition("=")
+            pairs.append((flag, value))
+            index += 1
+            continue
+        if (
+            token.startswith("-")
+            and index + 1 < len(run_args)
+            and not run_args[index + 1].startswith("-")
+        ):
+            pairs.append((token, run_args[index + 1]))
+            index += 2
+            continue
+        pairs.append((token, ""))
+        index += 1
+    return pairs
+
+
+def _expected_network() -> str:
+    value = os.environ.get("SANDBOX_NETWORK", "").strip()
+    if not value:
+        raise ConfigError(
+            "环境变量 SANDBOX_NETWORK 未设置：无法校验 run_args 的 --network 值。"
+            "不校验就等于允许模板把容器放到 docker default bridge 上。"
+        )
+    return value
+
+
+def _validate_run_args(
+    name: str, run_args: object, host_paths: list[str], expected_network: str
+) -> None:
+    if run_args is None:
+        raise ConfigError(f"[{name}] 缺少 sandbox_kwargs.run_args：容器会落在 docker default bridge 上（完整外网）")
+    if not isinstance(run_args, list) or not all(isinstance(item, str) for item in run_args):
+        raise ConfigError(f"[{name}] run_args 必须是字符串列表: {run_args!r}")
+
+    pairs = _iter_flag_values(run_args)
+    network_values = [value.strip() for flag, value in pairs if flag in {"--network", "--net"}]
+    if not network_values:
+        raise ConfigError(
+            f"[{name}] run_args 必须含 --network（隔离网段）。缺了就是 docker default bridge，"
+            "模型可以 git fetch 上游拿到真正的修复提交。"
+        )
+    for value in network_values:
+        if value != expected_network:
+            raise ConfigError(
+                f"[{name}] run_args 的 --network 必须是 {expected_network!r}，当前为 {value!r}。"
+                "bridge / default 会让容器落在 docker default bridge（172.17.0.0/16），而 "
+                "setup_sandbox_network.sh 只对隔离网段挂钩子 —— 那个容器完全在防火墙之外、"
+                "有完整外网；container:<name> 会共享别的容器 netns；host 直接暴露宿主网络栈；"
+                "none 会让黑盒 harness 够不到 Gateway。**只检查 --network 在不在是不够的。**"
+            )
+
+    for flag, value in pairs:
+        if flag in FORBIDDEN_FLAGS:
+            raise ConfigError(
+                f"[{name}] run_args 禁止 {flag}：{flag} 会绕过 sandbox 隔离"
+                + ("（host 命名空间 / 宿主 bind mount / 设备直通）" if flag != "--mount" else "（image_mounts 才是受支持的挂载方式）")
+            )
+        if flag == "--cap-add" and value.strip().upper() not in ALLOWED_CAP_ADD:
+            raise ConfigError(f"[{name}] run_args 禁止 --cap-add {value}（允许: {sorted(ALLOWED_CAP_ADD)}）")
+        if flag == "--security-opt":
+            for bad in ("seccomp=unconfined", "apparmor=unconfined"):
+                if bad in value:
+                    raise ConfigError(f"[{name}] run_args 禁止 --security-opt {value}")
+
+    for token in run_args:
+        if token.startswith("-") and any(token.startswith(prefix) for prefix in FORBIDDEN_FLAG_PREFIXES):
+            raise ConfigError(
+                f"[{name}] run_args 禁止 {token!r}：短选项的粘连写法（-v<src>:<dst>）与 -v 等价，"
+                "会把宿主路径挂进容器。"
+            )
+        for bad in FORBIDDEN_VALUE_SUBSTRINGS:
+            if bad in token:
+                raise ConfigError(f"[{name}] run_args 出现禁止的内容 {bad!r}: {token!r}")
+        for host_path in host_paths:
+            if host_path and host_path in token:
+                raise ConfigError(
+                    f"[{name}] run_args 引用了宿主路径 {host_path!r}：{token!r}。"
+                    "parquet 里有 gold patch / test_patch，绝不能挂进容器。"
+                )
+
+
+def _validate_agent_permissions(name: str, agent: dict[str, Any]) -> None:
+    """Black-box harness 固定 bypassPermissions，所以能关的工具必须显式关掉。"""
+    if agent.get("name") != "claude_code":
+        return
+    if agent.get("enable_web_tools"):
+        raise ConfigError(f"[{name}] claude_code 的 enable_web_tools 必须为 false（WebFetch/WebSearch 会拿到上游答案）")
+    if agent.get("enable_subagents"):
+        raise ConfigError(f"[{name}] claude_code 的 enable_subagents 必须为 false")
+
+
 def _require_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
@@ -126,8 +286,17 @@ def _referenced_fields(prompt_template: list[dict[str, Any]]) -> set[str]:
     return fields
 
 
-def static_validate(entries: list[dict[str, Any]]) -> None:
+def static_validate(entries: list[dict[str, Any]], host_paths: list[str] | None = None) -> None:
     names: set[str] = set()
+    if host_paths is None:
+        # 宿主路径守卫的第二层：没导出这些变量就无从比对，静默跳过等于把守卫关掉。
+        missing = [var for var in HOST_PATH_ENV_VARS if not os.environ.get(var, "").strip()]
+        if missing:
+            raise ConfigError(
+                f"环境变量 {missing} 未设置：都无法与 run_args 比对，宿主路径守卫会静默失效。"
+                "请先 `set -a; . env/cluster.env; set +a`，或在 launcher 里显式 export。"
+            )
+        host_paths = [os.environ[var].strip() for var in HOST_PATH_ENV_VARS]
     for entry in entries:
         if not isinstance(entry, dict) or not entry.get("name"):
             raise ConfigError(f"每个条目必须是带 name 的 mapping: {entry!r}")
@@ -157,6 +326,8 @@ def static_validate(entries: list[dict[str, Any]]) -> None:
                 f"可用: {sorted(DOCKER_SANDBOX_KWARGS)}（openyuanrong 的 env/add_to_path 不能搬过来）"
             )
 
+        _validate_run_args(name, kwargs.get("run_args"), host_paths, _expected_network())
+
         for mount in sandbox.get("image_mounts") or []:
             mount_path = mount.get("mount_path", "")
             if not mount_path.startswith("/") or mount_path == "/":
@@ -178,6 +349,7 @@ def static_validate(entries: list[dict[str, Any]]) -> None:
         limits = AGENT_MESSAGE_LIMITS.get(agent_name)
         if limits is None:
             raise ConfigError(f"[{name}] agent.name 必须是 claude_code 或 hermes，当前 {agent_name!r}")
+        _validate_agent_permissions(name, agent)
 
         template = entry.get("prompt_template")
         if template is not None:
@@ -231,14 +403,22 @@ def _synthetic_sample(name: str, fields: set[str]) -> dict[str, Any]:
 
 
 def pydantic_validate(entries: list[dict[str, Any]], uni_agent_root: str | None) -> list[str]:
-    """用 uni-agent 自己的 resolver + pydantic 模型按运行时合并路径校验一遍。"""
+    """用 uni-agent 自己的 resolver + pydantic 模型按运行时合并路径校验一遍。
+
+    import 不到 uni-agent 时**必须报错**：预检阶段「校验通过」如果是假的，比不校验更糟
+    （字段拼错会在 rollout 时才炸，表现为静默 0 分）。确实没有 uni-agent 的环境请显式传
+    ``--skip-pydantic``。
+    """
     if uni_agent_root:
         sys.path.insert(0, uni_agent_root)
     try:
         from uni_agent.tasks.config import TaskConfigResolver
         from uni_agent.tasks.registry import get_task_cls
-    except Exception as exc:  # noqa: BLE001 - 预检阶段允许降级
-        return [f"跳过 pydantic 校验（无法 import uni_agent: {exc}）"]
+    except Exception as exc:  # noqa: BLE001
+        raise ConfigError(
+            f"无法 import uni_agent（{exc}），pydantic 校验未执行。"
+            "确认 UNI_AGENT_ROOT 正确，或显式传 --skip-pydantic。"
+        ) from exc
 
     notes: list[str] = []
     for entry in entries:
@@ -255,25 +435,58 @@ def pydantic_validate(entries: list[dict[str, Any]], uni_agent_root: str | None)
     return notes
 
 
+def _yaml_loader() -> Any:
+    """A safe loader that rejects duplicate mapping keys.
+
+    ``yaml.safe_load`` silently keeps the last duplicate. That is exactly how a
+    second ``run_args:`` block (e.g. the hermes ``--env PATH`` one) can silently
+    override the hardening block and leave the container on the default bridge.
+    """
+    import yaml
+
+    class StrictLoader(yaml.SafeLoader):
+        pass
+
+    def _no_duplicate_keys(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any]:
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in mapping:
+                raise ConfigError(f"YAML 出现重复键 {key!r}：后一个会静默覆盖前一个")
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicate_keys)
+    return StrictLoader
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--template", required=True, help="模板 YAML 路径")
     parser.add_argument("--out", required=True, help="渲染产物路径（必须在共享存储上）")
     parser.add_argument("--uni-agent-root", default=os.environ.get("UNI_AGENT_ROOT", ""))
-    parser.add_argument("--no-validate", action="store_true", help="只渲染，不做校验")
+    parser.add_argument("--no-validate", action="store_true", help="只渲染，不做任何校验")
+    parser.add_argument(
+        "--skip-pydantic",
+        action="store_true",
+        help="跳过 uni-agent pydantic 校验（仅用于本机没有 uni-agent 的环境；静态校验仍会执行）",
+    )
     args = parser.parse_args()
 
     import yaml
 
     template_path = Path(args.template)
     rendered_text = render_text(template_path.read_text(encoding="utf-8"))
-    entries = yaml.safe_load(rendered_text)
+    entries = yaml.load(rendered_text, Loader=_yaml_loader())
     entries = entries if isinstance(entries, list) else [entries]
 
     notes: list[str] = []
     if not args.no_validate:
         static_validate(entries)
-        notes = pydantic_validate(entries, args.uni_agent_root or None)
+        if args.skip_pydantic:
+            notes = ["已跳过 pydantic 校验（--skip-pydantic）"]
+        else:
+            notes = pydantic_validate(entries, args.uni_agent_root or None)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -283,10 +496,13 @@ def main() -> int:
     for entry in entries:
         agent = entry.get("agent") or {}
         sandbox = entry.get("sandbox") or {}
+        kwargs = sandbox.get("sandbox_kwargs") or {}
         budget = agent.get("max_turns", agent.get("max_iterations"))
+        run_args = kwargs.get("run_args") or []
         print(
             f"[render] {entry['name']}: provider={sandbox.get('provider')} agent={agent.get('name')} "
-            f"turns={budget} mounts={[m.get('mount_path') for m in sandbox.get('image_mounts') or []]}"
+            f"turns={budget} mounts={[m.get('mount_path') for m in sandbox.get('image_mounts') or []]} "
+            f"run_args={len(run_args)}"
         )
     for note in notes:
         print(f"[render] {note}")

@@ -27,7 +27,22 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
-      run_args:
+      run_args: &hermes_env_run_args
+        # 网络：必须落在隔离网段上（scripts/setup_sandbox_network.sh 建的专用 bridge）。
+        # 不设 = docker default bridge = 完整外网，模型可以 git fetch 上游拿真答案。
+        - "--network"
+        - "__SANDBOX_NETWORK__"
+        # 资源上限：防止单个 episode 打爆节点、影响同节点其它 sandbox。
+        - "--pids-limit"
+        - "__SANDBOX_PIDS_LIMIT__"
+        - "--memory"
+        - "__SANDBOX_MEMORY__"
+        - "--cpus"
+        - "__SANDBOX_CPUS__"
+        - "--ulimit"
+        - "nofile=__SANDBOX_NOFILE__"
+        - "--security-opt"
+        - "apparmor=docker-default"
         - "--env"
         - "CONDA_DEFAULT_ENV=testbed"
         - "--env"
@@ -75,13 +90,7 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
-      run_args:
-        - "--env"
-        - "CONDA_DEFAULT_ENV=testbed"
-        - "--env"
-        - "CONDA_PREFIX=/opt/miniconda3/envs/testbed"
-        - "--env"
-        - "PATH=/opt/miniconda3/envs/testbed/bin:/opt/miniconda3/bin:/opt/conda/envs/testbed/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      run_args: *hermes_env_run_args
   agent:
     name: hermes
     max_iterations: __MAX_TURNS__
@@ -110,6 +119,22 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
+      run_args: &sandbox_run_args
+        # 网络：必须落在隔离网段上（scripts/setup_sandbox_network.sh 建的专用 bridge）。
+        # 不设 = docker default bridge = 完整外网，模型可以 git fetch 上游拿真答案。
+        - "--network"
+        - "__SANDBOX_NETWORK__"
+        # 资源上限：防止单个 episode 打爆节点、影响同节点其它 sandbox。
+        - "--pids-limit"
+        - "__SANDBOX_PIDS_LIMIT__"
+        - "--memory"
+        - "__SANDBOX_MEMORY__"
+        - "--cpus"
+        - "__SANDBOX_CPUS__"
+        - "--ulimit"
+        - "nofile=__SANDBOX_NOFILE__"
+        - "--security-opt"
+        - "apparmor=docker-default"
     # image_map:
     #   - from: "<公网镜像前缀>/**"
     #     to: "__REGISTRY__/terminal-bench/**"
@@ -141,6 +166,7 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
+      run_args: *sandbox_run_args
   agent:
     name: hermes
     max_iterations: __MAX_TURNS__
@@ -184,6 +210,7 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
+      run_args: *sandbox_run_args
   agent:
     name: hermes
     max_iterations: __MAX_TURNS__
@@ -214,6 +241,7 @@
       pull_policy: missing
       pull_timeout: 1800
       start_timeout: 900
+      run_args: *sandbox_run_args
   agent:
     name: hermes
     max_iterations: __MAX_TURNS__

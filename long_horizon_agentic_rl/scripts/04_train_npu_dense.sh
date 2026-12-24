@@ -17,6 +17,9 @@ set -xeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_ROOT="${INFRA_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+# 后面生成 runtime_env 的 python 块要求 INFRA_ROOT 在**子进程环境**里（它通常是这里派生的，
+# 不在 cluster.env 里）；render_task_config.py 的宿主路径守卫也要这四个变量都在环境里。
+export INFRA_ROOT UNI_AGENT_ROOT DATA_DIR RUNTIME_DIR
 
 : "${UNI_AGENT_ROOT:?需要 UNI_AGENT_ROOT}"
 : "${MODEL_PATH:?需要 MODEL_PATH}"
@@ -133,7 +136,9 @@ test_freq="${TEST_FREQ:-10}"
 # 渲染器从环境变量取占位符；用户可能只 source 了 cluster.env 而没 set -a，这里统一导出。
 export MAX_TURNS AGENT_RUN_TIMEOUT MAX_CONTEXT_TOKENS AUTO_COMPACT_WINDOW MAX_TOKENS_PER_TURN \
     CLAUDE_TOOL_IMAGE HERMES_TOOL_IMAGE SWE_REBENCH_IMAGE_PREFIX SWE_BENCH_IMAGE_PREFIX \
-    SWE_BENCH_PRO_IMAGE_PREFIX R2E_GYM_IMAGE_PREFIX REGISTRY
+    SWE_BENCH_PRO_IMAGE_PREFIX R2E_GYM_IMAGE_PREFIX REGISTRY \
+    SANDBOX_NETWORK SANDBOX_PIDS_LIMIT SANDBOX_MEMORY SANDBOX_CPUS SANDBOX_NOFILE \
+    DATA_DIR RUNTIME_DIR INFRA_ROOT UNI_AGENT_ROOT
 
 case "${AGENT}" in
     claude_code) template="${INFRA_ROOT}/configs/task_config_claude_code_docker.yaml" ;;
@@ -187,9 +192,19 @@ for key in (
     if value:
         env[key] = value
 base["env_vars"] = env
+# clean-room runner（runner_fqn=isolated_runner.run_task_isolated）必须可导入。
+# ray job submit 的 job 不继承节点环境变量，所以只能走 runtime_env 的 PYTHONPATH；
+# 这里是在**已有**的 PYTHONPATH 上追加，不是新增一个重复键。
+infra_root = os.environ.get("INFRA_ROOT", "")
+if not infra_root:
+    print("[train] ERROR: INFRA_ROOT 未设置（clean-room runner 需要它可导入）", file=sys.stderr)
+    raise SystemExit(1)
+existing_pythonpath = env.get("PYTHONPATH", "")
+env["PYTHONPATH"] = f"{infra_root}/scripts:{existing_pythonpath}" if existing_pythonpath else f"{infra_root}/scripts"
+base["env_vars"] = env
 with open(sys.argv[2], "w", encoding="utf-8") as handle:
     yaml.safe_dump(base, handle, sort_keys=False)
-print(f"[train] runtime env -> {sys.argv[2]} env_vars={sorted(env)}")
+print(f"[train] runtime env -> {sys.argv[2]} env_vars={sorted(env)} PYTHONPATH={env['PYTHONPATH']}")
 PY
 
 if [[ -z "${UNI_AGENT_GATEWAY_BIND_ADDRESS:-}" ]]; then
@@ -307,7 +322,7 @@ ray job submit "${RAY_ARGS[@]}" \
     ++actor_rollout_ref.rollout.agent.agent_loop_manager_class=uni_agent.framework.entry.AgentFrameworkRolloutAdapter \
     ++actor_rollout_ref.rollout.custom.agent_framework.gateway_count="${GATEWAY_COUNT}" \
     ++actor_rollout_ref.rollout.custom.agent_framework.log_dir="${AGENT_LOG_DIR}" \
-    ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.runner_fqn=uni_agent.framework.task_runner.run_task \
+    ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.runner_fqn=isolated_runner.run_task_isolated \
     ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.dispatch_mode=ray_task \
     ++actor_rollout_ref.rollout.custom.agent_framework.allowed_request_sampling_param_keys="[temperature,top_p,top_k]" \
     ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.task.max_concurrent_sessions="${CONCURRENCY}" \
@@ -357,6 +372,8 @@ ray job submit "${RAY_ARGS[@]}" \
     reward.custom_reward_function.path="${INFRA_ROOT}/scripts/efficiency_reward.py" \
     reward.custom_reward_function.name=score_with_efficiency_penalty \
     ++reward.custom_reward_function.reward_kwargs.efficiency_profile_path="${INFRA_ROOT}/configs/efficiency_penalty.yaml" \
+    ++reward.custom_reward_function.reward_kwargs.violation_profile_path="${INFRA_ROOT}/configs/violation_penalty.yaml" \
+    ++reward.custom_reward_function.reward_kwargs.group_size="${N_RESP_PER_PROMPT}" \
     'trainer.logger=["console"]' \
     trainer.project_name="${PROJECT_NAME}" \
     trainer.experiment_name="${EXP_NAME}" \

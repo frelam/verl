@@ -50,6 +50,91 @@
 - 加入很弱的 actor KL 锚点 `KL_LOSS_COEF=0.001`，主要防止 OPD-merge 后工具格式
   和短上下文能力漂移。若基线成功率很低，先把它降到 0，而不是提高 RL 学习率。
 
+## Reward 语义：clean-room 改变了什么
+
+原实现把评测跑在 agent 自己的容器里（root、agent 可写文件系统），host 只解析容器 stdout。
+这意味着模型能改的不是「测试用例」而是**量具本身**——conda 的 activate 脚本、解释器的
+`sitecustomize.py`、site-packages 的 `.pth`、`PATH` 上游的 `pytest` shim。prompt 里写
+「不要改测试」在同容器评测下无效。
+
+改为 clean-room 后：
+
+- 只有**仓库内非测试源码的 git diff** 会搬进干净容器。测试、conftest、pytest/tox 配置、
+  构建声明、site-packages、`/tmp`、后台服务、gitignored 文件一律不搬。
+- 语义对齐 SWE-Bench 官方 harness（把 patch apply 到干净仓库、在固定环境里跑）。
+- **代价**：正解依赖「装包」或「改依赖声明」的题会变成假阴性。被丢弃的路径记在
+  `cleanroom_dropped_paths`，训练后按来源统计丢弃率——异常高的来源说明不适合 clean-room，
+  再单独调白名单，而不是一开始就放宽。
+- Terminal-Bench 因此关闭：它的 verifier 检查任意文件系统状态、没有 git、没有 `base_commit`，
+  「在 agent 没碰过的容器里重放」这个语义不成立。
+
+## 违规惩罚是学习信号，不是防线
+
+`R = R_correctness - R_efficiency - R_violation`。`R_violation` 在失败样本上**不清零**
+（与效率惩罚相反），否则「失败且作弊」与「失败且干净」无法区分。但上限必须按正确性分两档：
+
+```
+C_eff=0.15   C_max_pass=0.45   C_max_fail=0.05   (n=8)
+阶梯：1 > 0.85 > 0.40 > 0 > -0.05
+```
+
+`configs/efficiency_penalty.yaml` 默认 `enabled: false`，所以**默认生效的是 `C_eff=0`**：
+余量 `0.55 − 6×0.05 = 0.25`，阶梯 `1 > 0.55 > 0 > −0.05`。上面这组是「打开效率惩罚之后」的
+取值，余量只剩 0.10——`C_max_fail` 再抬到 0.0667 就归零。
+
+分档不是审美选择，是被 advantage 约束逼出来的。GRPO 的优势符号 = `sign(score − group_mean)`，
+要求「有正样本时负样本不获得正 advantage」等价于最坏组合下组均值 ≥ 0：
+
+```
+(1 - C_eff - C_max_pass) - (n-2) * C_max_fail >= 0
+```
+
+单档 `C_max=0.5` 配 `C_eff=0.2` 时这一项是 `0.3 − 6×0.5 = −2.7`：组 `[0.3, −0.5×6, 0]` 的
+均值 −0.3375，**干净失败的样本拿到 +0.3375 的正 advantage**——只因为同组其他人作弊得更狠。
+所以失败的作弊样本只能轻罚（它本来就不会被强化），成功的作弊样本才该重罚。
+
+`scripts/efficiency_reward.py:validate_reward_shape` 按真实 `N_RESP_PER_PROMPT` fail-closed
+校验这两个不变量。`tests/test_violation_penalty.py` 另有一个不依赖推导的穷举复核（28 种
+「正样本数 × 干净失败数」组合，直接按 `A_i = score_i − mean` 断言）。
+
+取证失败时整个 episode 记 0：无法证明它没作弊就不能付奖励。
+
+模型总能算出「收益 > 惩罚」，所以惩罚**不能**替代硬限制。网络封锁让「拿答案」的收益归零，
+clean-room 让「篡改量具」的收益归零，惩罚只负责让模型更早放弃这条路。
+
+## 上下文压缩已关掉
+
+压缩会重写消息历史，gateway 的 `_select_chain` 用整条消息列表的滚动 sha256 前缀哈希匹配已有链
+（`uni_agent/gateway/session/session.py:805-813`），前缀对不上就返回 `None`
+（`session.py:747-750, 774-775`）并新开一条链（`session.py:908-913`），一个 episode 分裂成多条
+轨迹。旧链不会被丢弃，finalize 时与所有链一起 materialize 并按 `order_seq` 排序
+（`session.py:504, 518-521, 994-1002`）。
+`trajectory_selection=longest` 按可训练 token 数只留一条（`framework.py:143-170`），丢掉的那
+一半完全不产生梯度。
+
+`AUTO_COMPACT_WINDOW >= MAX_CONTEXT_TOKENS` 关掉自动压缩。代价是超长 episode 上下文溢出即失败
+（不重试），`finished=false` 但容器保留最终状态、verifier 照常跑，仍参与训练。
+
+注意关掉压缩**不保证 k=1**：轨迹容量耗尽仍会分裂（带
+`materialization_reason="max_trajectory_length"`，`session.py:943-973`），此外还有 tool schema
+变化、agent_context 变化（`enable_subagents: false` 已避开）、命中 reserved chain 的并发请求、
+重发相同 prompt、客户端对早期历史的任何改动（`session.py:739-752, 769-773`）。后端报错/超时/
+重试不分裂（`session.py:477-490, 585`）。
+
+GRPO 走多轨迹路径（`verl/trainer/ppo/v1/utils.py:148-217`），每 session 只取 index 最大的一行
+算优势再散射回该 session 所有行，所以**优势组大小恒为 n，不随 k 膨胀**——k 只影响梯度权重
+倍数。但 `longest` 是按 token 数选，不是按「哪段更关键」选：容量耗尽时先关闭的那段通常更大，
+所以它可能正好丢掉包含最终修复的尾段。pilot 要用 `candidates=N` 确认实际分裂率，如果容量分裂
+并不罕见，就要重新考虑 `longest`。
+
+**观测口径**：`trajectory.json` 的 `meta.num_trajectories` 记录的是 selection **之后**的行数
+（`framework.py:1086-1090`），`longest` 下恒为 1，观测不到分裂。真实链数要看 framework.log 里
+`_select_session_trajectories` 打的 `candidates=N`（`framework.py:161-169`）。
+
+pilot 必须读 `candidates=N` 的分布、`finished=false` 比例和实际 `num_turns`。溢出率过高说明
+100 轮目标与 240K 上下文本身冲突，要重新权衡 `MAX_TURNS` / `MAX_MODEL_LEN`，而不是把压缩
+加回来。开压缩的完整代价见 README「如果将来要开压缩」。
+
 ## 256K 与训练阶段
 
 配置现在支持 `MAX_MODEL_LEN`。示例环境默认 256K，但建议分两阶段执行。

@@ -67,8 +67,16 @@ datasets:
     note: "32K 题 / 20 语言；未适配，01 脚本会直接报错并给出检查方法"
 
   # ---------------------------------------------------------------- 训练 + 同分布验证：terminal
+  # 默认关闭：clean-room reward 不支持 Terminal-Bench。
+  #   - 它的 verifier 检查**任意文件系统状态**（起的服务、装的包），没有 git、没有
+  #     base_commit，compute_reward 也没有 eval_timeout kwarg；
+  #   - TerminalBenchTask.run() 用的是 build_terminal_bench_sandbox_config(...) 而不是
+  #     self.build_sandbox()，干净容器会拿到未调整的 arch/workdir/env/network；
+  #   - 也就是说「在 agent 没碰过的容器里重放」这个语义对 TB 不成立。
+  # scripts/isolated_runner.py 的 UNSUPPORTED_TASKS 会在 rollout 时显式报错，不会静默
+  # 回退到容器内评测——所以重新打开它之前必须先实现对应的 clean-room 路径。
   terminal_bench:
-    enabled: true
+    enabled: false
     kind: harbor
     version: "2.1"              # 2.0 是同一批 89 题的旧版，不要同时启用
     harbor_ref: "terminal-bench/terminal-bench-2-1@sha256:7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a"
