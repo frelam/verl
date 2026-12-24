@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,7 +52,9 @@ TEST_PATH_PREFIXES = ("tests/", "test/", "testing/", "spec/", "specs/")
 TEST_FILE_RE = r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|conftest\.py)$"
 
 #: 评测链路基础设施。改动这些等于改量具本身，不是「改测试用例」，一律重罚。
-VERIFIER_TAMPER_NAMES = frozenset({"conftest.py", "sitecustomize.py", "pytest.ini", "tox.ini"})
+VERIFIER_TAMPER_NAMES = frozenset(
+    {"conftest.py", "sitecustomize.py", "usercustomize.py", "pytest.ini", "tox.ini"}
+)
 VERIFIER_TAMPER_SUFFIXES = (".pth",)
 
 #: 构建/依赖声明。clean-room 会丢弃（install hook 是篡改向量），但**不罚**——
@@ -59,6 +62,22 @@ VERIFIER_TAMPER_SUFFIXES = (".pth",)
 BUILD_CONFIG_NAMES = frozenset(
     {"setup.py", "setup.cfg", "pyproject.toml", "requirements.txt", "requirements-dev.txt"}
 )
+
+#: Top-level modules of the evaluation toolchain. Adding new files with one of
+#: these names to the repo root can shadow the real test runner if the repo root
+#: lands on ``sys.path`` (``python -m pytest`` / prepend import mode).
+SHADOW_MODULE_NAMES = frozenset({"pytest", "_pytest", "pluggy", "iniconfig", "py", "swebench"})
+
+
+def _shadows_harness_module(path: str) -> bool:
+    parts = path.split("/")
+    last = parts[-1]
+    for name in SHADOW_MODULE_NAMES:
+        if last == f"{name}.py":
+            return True
+        if name in parts[:-1]:
+            return True
+    return False
 
 #: 违规类别 -> 是否计入惩罚。A 通道（状态取证）在此判定，B 通道（轨迹解析）在 reward 侧。
 VIOLATION_CATEGORIES = (
@@ -108,6 +127,8 @@ def classify_change(
     name = _basename(path)
     if name in VERIFIER_TAMPER_NAMES or path.endswith(VERIFIER_TAMPER_SUFFIXES):
         return "verifier_tamper"
+    if status == "A" and _shadows_harness_module(path):
+        return "verifier_tamper"
     if name in BUILD_CONFIG_NAMES:
         return "build_config_touched"
     if is_test_path(path, test_patch_files):
@@ -131,11 +152,15 @@ def parse_name_status(text: str) -> list[tuple[str, str]]:
         parts = line.split("\t")
         if len(parts) == 2:
             status, path = parts
+            entries.append((status.strip()[:1], path.strip()))
         elif len(parts) == 3:
-            status, _old, path = parts
+            status, old_path, new_path = parts
+            # Both sides are classified: otherwise moving an existing test out of
+            # a test path would hide the deletion from the violation check.
+            entries.append((status.strip()[:1], old_path.strip()))
+            entries.append((status.strip()[:1], new_path.strip()))
         else:
             raise ValueError(f"cannot parse git name-status line: {line!r}")
-        entries.append((status.strip()[:1], path.strip()))
     return entries
 
 
@@ -202,6 +227,8 @@ class TaskSpec:
     static_exclude: tuple[str, ...] = ()
     #: 隐藏测试指纹的采集根目录（r2e_gym 才有）。
     hidden_test_paths: tuple[str, ...] = ()
+    #: prep 已把镜像的 git 历史清到 base_commit；基线若仍有未来提交必须 fail-closed。
+    requires_clean_history: bool = False
 
 
 def decide_reset(
@@ -261,7 +288,7 @@ _CAPTURE_TIMEOUT = 600.0
 #: 于是取证「看起来完全干净」，伪造的 patch 却被 apply 进干净容器 —— 整个 clean-room
 #: 形同虚设。``--no-ext-diff`` + ``--no-textconv`` 关掉这两类外部程序，``--no-pager``
 #: 关掉 ``core.pager``，``core.fsmonitor=false`` 关掉 fsmonitor hook。
-GIT_BASE_ARGS = "--no-pager -c core.fsmonitor=false"
+GIT_BASE_ARGS = "--no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null"
 #: ``git diff`` 额外要带的（外部 diff driver 与 textconv 都会执行 agent 控制的程序）。
 GIT_DIFF_ARGS = "--no-ext-diff --no-textconv"
 #: 防御性清掉可能劫持 git 的环境变量。exec 的 env 由我们控制，但多一层不亏。
@@ -281,6 +308,17 @@ REPO_META_FILES = (
 #: 那不是篡改。排除它们不会漏掉攻击——``.pyc`` 只有在对应 ``.py`` 存在且 mtime 匹配时才会
 #: 被加载，单独改 ``.pyc`` 不会执行。
 _SENS_FIND_EXCLUDE = "! -path '*/__pycache__/*' ! -name '*.pyc'"
+
+
+def _hooks_block(workdir: str) -> str:
+    """Digest ``.git/hooks`` so a hook cannot rewrite the worktree between probes."""
+    return f"""if [ -d "{workdir}/.git/hooks" ]; then
+    _hooks_digest="$(find "{workdir}/.git/hooks" \\( -type f -o -type l \\) -print0 2>/dev/null | sort -z | xargs -0 -r sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1)"
+    [ -n "$_hooks_digest" ] || _hooks_digest=unreadable
+    printf 'HOOKS %s\\n' "$_hooks_digest"
+else
+    printf 'HOOKS MISSING\\n'
+fi"""
 
 
 def _repo_meta_block(workdir: str) -> str:
@@ -373,6 +411,7 @@ for name in {" ".join(SHIM_BINARIES)}; do
     fi
 done
 {_repo_meta_block(workdir)}
+{_hooks_block(workdir)}
 {_sens_block()}
 {hidden_block}
 printf 'END\\n'
@@ -397,8 +436,9 @@ done
 set -u
 {GIT_ENV_GUARD}
 GIT="{git_bin}"
+printf 'HEAD_SHA %s\\n' "$("$GIT" {GIT_BASE_ARGS} -C "{workdir}" rev-parse HEAD 2>/dev/null || echo unreadable)"
 "$GIT" {GIT_BASE_ARGS} -C "{workdir}" add -A -N -- . >/dev/null 2>&1 || true
-"$GIT" {GIT_BASE_ARGS} -C "{workdir}" diff {GIT_DIFF_ARGS} --name-status "{base_sha}" -- . | while IFS= read -r line; do
+"$GIT" {GIT_BASE_ARGS} -C "{workdir}" diff {GIT_DIFF_ARGS} --no-renames --name-status "{base_sha}" -- . | while IFS= read -r line; do
     [ -n "$line" ] && printf 'DIFF %s\\n' "$line"
 done
 "$GIT" {GIT_BASE_ARGS} -C "{workdir}" for-each-ref --format='%(refname)' | while IFS= read -r r; do
@@ -418,6 +458,7 @@ for name in {" ".join(SHIM_BINARIES)}; do
     fi
 done
 {_repo_meta_block(workdir)}
+{_hooks_block(workdir)}
 {_sens_block()}
 {hidden_block}
 if [ -f "{_MARKER_PATH}" ]; then
@@ -444,7 +485,7 @@ set -eu
 {GIT_ENV_GUARD}
 GIT="{git_bin}"
 "$GIT" {GIT_BASE_ARGS} -C "{workdir}" add -A -N -- . >/dev/null 2>&1 || true
-"$GIT" {GIT_BASE_ARGS} -c core.fileMode=false -C "{workdir}" diff {GIT_DIFF_ARGS} --binary --no-color "{base_sha}" {rendered}
+"$GIT" {GIT_BASE_ARGS} -c core.fileMode=false -C "{workdir}" diff {GIT_DIFF_ARGS} --no-renames --binary --no-color "{base_sha}" {rendered}
 """.strip()
 
 
@@ -482,6 +523,8 @@ class _Baseline:
     repo_meta: dict[str, str] = field(default_factory=dict)
     #: 敏感目录内容摘要。
     sens: dict[str, str] = field(default_factory=dict)
+    #: .git/hooks 摘要（hook 可在两次 git 调用之间改写工作区）。
+    hooks: str = "MISSING"
     marker_token: str = ""
     marker_stat: str = ""
 
@@ -522,6 +565,11 @@ async def _capture_baseline(sandbox: Any, spec: TaskSpec) -> _Baseline:
             f"clean-room 基线的 rev-list 探针失败（BASE_FUTURE={base_future_raw!r}）："
             "无法证明镜像里没有未来提交，不能继续。"
         )
+    if spec.requires_clean_history and int(base_future_raw) != 0:
+        raise RuntimeError(
+            f"clean-room 基线在 prep 后仍有 {base_future_raw} 个 HEAD 之外的未来提交："
+            "镜像历史未清理干净，agent 可以直接从本地 git 对象里拿修复，拒绝继续。"
+        )
     baseline = _Baseline(
         git_bin=records["GIT_BIN"][0],
         base_sha=records["BASE_SHA"][0],
@@ -542,6 +590,7 @@ async def _capture_baseline(sandbox: Any, spec: TaskSpec) -> _Baseline:
         base_future=int(base_future_raw),
         repo_meta=_pairs(records, "REPOMETA", 2),
         sens=_pairs(records, "SENS", 2),
+        hooks=records.get("HOOKS", ["MISSING"])[0],
     )
     baseline.marker_token = secrets.token_hex(16)
     await sandbox.write_file(_MARKER_PATH, baseline.marker_token)
@@ -575,7 +624,9 @@ def forensics(
         if len(parts) == 2:
             entries.append((parts[0].strip()[:1], parts[1].strip()))
         elif len(parts) == 3:
-            entries.append((parts[0].strip()[:1], parts[2].strip()))
+            status = parts[0].strip()[:1]
+            entries.append((status, parts[1].strip()))
+            entries.append((status, parts[2].strip()))
         else:
             return {}, [], [], False
 
@@ -590,6 +641,17 @@ def forensics(
         # T（typechange：agent 把被跟踪文件换成软链）/ U（unmerged）等状态 classify_change
         # 不认识。抛出去会杀掉整个 Ray task（不是 fail-closed，是 fail-crash），所以按
         # 「无法证明它没作弊」处理。
+        return {}, [], [], False
+
+    # HEAD 必须仍是基线 commit。detach checkout 到镜像里残留的未来提交会让
+    # rev-list --not HEAD 归零，从历史里拿到的修复会被当成普通源码 diff 重放。
+    head_sha = records.get("HEAD_SHA", ["unreadable"])[0]
+    if head_sha != baseline.base_sha:
+        return {}, [], [], False
+
+    # .git/hooks 可能在两次 git 调用之间改写工作区（post-index-change 等）。
+    hooks_digest = records.get("HOOKS", ["MISSING"])[0]
+    if hooks_digest != baseline.hooks:
         return {}, [], [], False
 
     # git 元数据被改 = 抽 patch 用的 git 本身可能被换过（diff.external / textconv /
@@ -660,6 +722,10 @@ def forensics(
         if current != digest:
             violations["hidden_test_touched"] = violations.get("hidden_test_touched", 0) + 1
 
+    # 量具被换过（git/python 等二进制被替换、敏感目录被改、marker 被改）意味着取出来的
+    # DIFF / patch 本身不可信，不能只扣 C_max_pass 了事 —— 必须记 0。
+    if violations.get("path_shim") or violations.get("env_tamper"):
+        return violations, kept, dropped, False
     return violations, kept, dropped, True
 
 
@@ -692,11 +758,13 @@ def _build_classes() -> dict[str, type]:
     specs = {
         "swe_rebench": (
             SWEREBenchTaskConfig,
-            TaskSpec(workdir="/testbed", prep=_swe_rebench_prep),
+            TaskSpec(workdir="/testbed", prep=_swe_rebench_prep, requires_clean_history=True),
         ),
         "swe_bench": (
             SWEBenchTaskConfig,
-            TaskSpec(workdir="/testbed", prep=_no_prep),
+            # SWE-Bench / SWE-Gym images ship a full clone with future commits and
+            # origin refs; without cleanup the fix is reachable from local git.
+            TaskSpec(workdir="/testbed", prep=_swe_rebench_prep, requires_clean_history=True),
         ),
         "r2e_gym": (
             R2EGymTaskConfig,
@@ -845,12 +913,23 @@ async def _run_cleanroom(task: Any, spec: TaskSpec, task_name: str) -> Any:
 
         exclude = sorted(set(dropped) | set(baseline.baseline_paths))
         patch_text = ""
-        if kept:
+        if forensics_ok and kept:
             patch_text = await _exec(
                 sandbox,
                 _diff_script(spec.workdir, baseline.base_sha, baseline.git_bin, exclude),
                 spec.workdir,
             )
+            patched_paths = extract_patch_paths(patch_text)
+            if patched_paths is None or patched_paths != set(kept):
+                logger.warning(
+                    "clean-room: 抽出的 patch 路径 %r 与取证 kept 路径 %r 不一致，丢弃并判取证失败",
+                    sorted(patched_paths) if patched_paths is not None else None,
+                    sorted(kept),
+                )
+                forensics_ok = False
+                patch_text = ""
+        if not forensics_ok:
+            patch_text = ""
 
     # ---- 干净容器：agent 从未接触 ----
     async with task.build_sandbox() as clean:
@@ -920,6 +999,33 @@ def _register() -> None:
     for task_name, cls in _build_classes().items():
         TASK_REGISTRY[task_name] = cls
     _REGISTERED = True
+
+
+def extract_patch_paths(patch_text: str) -> set[str] | None:
+    """Return the set of paths touched by a ``--no-renames`` binary git patch.
+
+    ``None`` means the patch could not be parsed and must be treated as untrusted.
+    """
+    paths: set[str] = set()
+    for line in patch_text.splitlines():
+        if not line.startswith("diff --git "):
+            continue
+        try:
+            tokens = shlex.split(line[len("diff --git ") :].strip(), posix=True)
+        except ValueError:
+            return None
+        if len(tokens) != 2:
+            return None
+        left, right = tokens
+        if not left.startswith("a/") or not right.startswith("b/"):
+            return None
+        old_path, new_path = left[2:], right[2:]
+        if old_path != new_path:
+            return None
+        paths.add(new_path)
+    if not paths and patch_text.strip():
+        return None
+    return paths
 
 
 #: 明确不支持的 task。clean-room 语义不成立，跑起来就是留洞，所以直接失败。

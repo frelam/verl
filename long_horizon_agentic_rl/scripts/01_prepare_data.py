@@ -58,7 +58,11 @@ class DataError(RuntimeError):
 # OpenThoughts-Agent-v1-RL（Harbor 任务包）转换
 # ------------------------------------------------------------------------------------
 
-_OPEN_THOUGHTS_DEFAULT_SOLUTION_PATHS = ("/app", "/workspace", "/root", "/home", "/srv", "/data")
+#: /root and /home are deliberately NOT defaults: replaying an entire home directory
+#: carries user-site startup hooks and unrelated caches into the trusted test
+#: container. When the instruction explicitly names a path there, inference narrows
+#: it to that exact file/directory instead of the whole home.
+_OPEN_THOUGHTS_DEFAULT_SOLUTION_PATHS = ("/app", "/workspace", "/srv", "/data")
 _OPEN_THOUGHTS_PROMPT_FILES = ("instruction.md", "INSTRUCTION.md", "instruction.txt")
 _OPEN_THOUGHTS_TESTS_DIRS = ("tests", "__TESTS")
 _OPEN_THOUGHTS_SOLUTION_DIRS = ("solution", "__SOLUTION")
@@ -162,11 +166,19 @@ def _ot_root_for_path(
         if parent in {"/etc", "/"} or any(paths_overlap(parent, prefix) for prefix in protected):
             return None
         return (parent if _looks_like_file_path(norm) else norm), "dir"
+    for base in ("/root", "/home"):
+        if norm == base:
+            return base, "dir"
+        if norm.startswith(base + "/"):
+            # Narrow to the exact path the task mentions, never the whole home tree.
+            name = posixpath.basename(norm)
+            hidden_file = name.startswith(".") and name not in {
+                ".local", ".config", ".ssh", ".cache", ".venv", ".git", ".kube", ".npm",
+            }
+            return norm, ("file" if _looks_like_file_path(norm) or hidden_file else "dir")
     for base in (
         "/app",
         "/workspace",
-        "/root",
-        "/home",
         "/srv",
         "/data",
         "/mnt",
@@ -421,7 +433,7 @@ def _build_open_thoughts_rows(
     if not isinstance(verifier_entry, dict) or not verifier_entry.get("version"):
         raise DataError(f"{name}: bundle 未登记 verifier_id={verifier_id!r}")
     verifier_version = str(verifier_entry["version"])
-    protected = list(runtime.protected_prefixes)
+    protected = list(runtime.protected_prefixes) + list(tc.DEFAULT_RESERVED_PREFIXES)
 
     local_dir = cfg.get("local_dir")
     if local_dir:

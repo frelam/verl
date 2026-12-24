@@ -136,6 +136,9 @@ def test_build_open_thoughts_rows_converts_harbor_task(tmp_path):
     assert "/app" in paths and paths["/app"] == "dir"
     assert "/etc/myapp" in paths and paths["/etc/myapp"] == "dir"
     assert "/usr/bin/python3" not in paths
+    # tests 目录里出现的 /tests/... 不能变成 agent solution root（否则 conftest 可被注入）。
+    assert "/tests" not in paths
+    assert "/logs/verifier" not in paths
     workload = contract["workload"]
     assert "cd /tests" in workload["argv"][-1] and "/tests/test.sh" in workload["argv"][-1]
     file_map = {item["path"]: item["content"] for item in workload["files"]}
@@ -256,3 +259,51 @@ def test_open_thoughts_workload_verifier_parses_markers(tmp_path):
     result2 = json.loads(completed2.stdout)
     assert result2["resolved"] == 0.0
     assert "reward file missing" in result2["detail"]
+
+
+def test_default_solution_paths_do_not_replay_whole_home():
+    assert "/root" not in PREP._OPEN_THOUGHTS_DEFAULT_SOLUTION_PATHS
+    assert "/home" not in PREP._OPEN_THOUGHTS_DEFAULT_SOLUTION_PATHS
+
+
+def test_root_and_home_mentions_are_narrowed_to_exact_path():
+    protected = ["/bin", "/usr/bin"]
+    po = lambda a, b: a == b or a.startswith(b + "/") or b.startswith(a + "/")
+    assert PREP._ot_root_for_path("/root/out.txt", protected=protected, paths_overlap=po) == (
+        "/root/out.txt",
+        "file",
+    )
+    assert PREP._ot_root_for_path("/home/u/work", protected=protected, paths_overlap=po) == (
+        "/home/u/work",
+        "dir",
+    )
+
+
+def _load_verifier():
+    spec = importlib.util.spec_from_file_location("open_thoughts_workload", BUNDLE_VERIFIER)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_verifier_ignores_markers_in_log_tail():
+    verifier = _load_verifier()
+    stdout = (
+        "__OPEN_THOUGHTS_REWARD__=0\n"
+        "__OPEN_THOUGHTS_RC__=1\n"
+        "some test log\n"
+        "__OPEN_THOUGHTS_REWARD__=1.0\n"
+        "__OPEN_THOUGHTS_RC__=0\n"
+    )
+    reward, rc, seen = verifier._parse_markers(stdout)
+    assert seen is True
+    assert reward == 0.0
+    assert rc == 1
+
+
+def test_verifier_first_reward_marker_wins():
+    verifier = _load_verifier()
+    stdout = "__OPEN_THOUGHTS_REWARD__=0.25\n__OPEN_THOUGHTS_REWARD__=1.0\n__OPEN_THOUGHTS_RC__=0\n"
+    reward, rc, seen = verifier._parse_markers(stdout)
+    assert (reward, rc, seen) == (0.25, 0, True)

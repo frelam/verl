@@ -55,6 +55,32 @@ DEFAULT_PROTECTED_PREFIXES: tuple[str, ...] = (
     "/etc/ld.so.conf.d",
 )
 
+#: Evaluation infrastructure and reward bookkeeping paths. They may never be
+#: declared as agent solution paths, otherwise the agent's replayed state can
+#: inject conftest / startup hooks or pre-seed the reward file next to trusted
+#: tests.
+DEFAULT_RESERVED_PREFIXES: tuple[str, ...] = ("/tests", "/logs")
+
+#: File names that execute automatically when the trusted test workload starts
+#: Python / pytest / a shell. Agent state containing these must never be replayed
+#: into the clean evaluation container.
+REPLAY_HOOK_NAMES = frozenset(
+    {"sitecustomize.py", "usercustomize.py", "conftest.py", "pytest.ini", "tox.ini"}
+)
+REPLAY_HOOK_SUFFIXES = (".pth",)
+SHELL_RC_NAMES = frozenset({".bashrc", ".bash_profile", ".profile", ".zshrc", ".zshenv"})
+
+
+def is_replay_hook_path(path: str) -> bool:
+    """True for paths that would inject code into the test process on startup."""
+    name = posixpath.basename(path)
+    if name in REPLAY_HOOK_NAMES or path.endswith(REPLAY_HOOK_SUFFIXES):
+        return True
+    if name in SHELL_RC_NAMES:
+        return True
+    return False
+
+
 #: A task image may not be used unless pinned and allowlisted. Digest is enforced by
 #: the episode; this module only validates the reference shape.
 _CONTRACT_KEYS = {
@@ -244,6 +270,7 @@ def validate_contract(
     raw: Any,
     *,
     protected_prefixes: Sequence[str] = DEFAULT_PROTECTED_PREFIXES,
+    reserved_prefixes: Sequence[str] = DEFAULT_RESERVED_PREFIXES,
     known_verifiers: Mapping[str, Mapping[str, Any]] | None = None,
     limits: Limits = Limits(),
 ) -> Contract:
@@ -286,6 +313,7 @@ def validate_contract(
     if len(raw_paths) > limits.max_paths:
         raise ContractError(f"solution_paths 数量 {len(raw_paths)} 超过上限 {limits.max_paths}")
     protected = [_norm_abs(p, label="protected_prefix") for p in protected_prefixes]
+    reserved = [_norm_abs(p, label="reserved_prefix") for p in reserved_prefixes]
     solution_paths: list[SolutionPath] = []
     for index, item in enumerate(raw_paths):
         label = f"solution_paths[{index}]"
@@ -310,6 +338,11 @@ def validate_contract(
             if paths_overlap(path, protected_path):
                 raise ContractError(
                     f"{label}.path={path!r} 与受保护前缀 {protected_path!r} 重叠（工具链/量具永不重放）"
+                )
+        for reserved_path in reserved:
+            if paths_overlap(path, reserved_path):
+                raise ContractError(
+                    f"{label}.path={path!r} 与评测保留路径 {reserved_path!r} 重叠（测试/奖励文件永不重放）"
                 )
         for earlier in solution_paths:
             if paths_overlap(path, earlier.path):
@@ -417,6 +450,12 @@ def validate_contract(
                 raise ContractError(
                     f"workload.files 总字节数超过上限 {limits.max_total_bytes}"
                 )
+            for root in solution_paths:
+                if paths_overlap(abs_path, root.path):
+                    raise ContractError(
+                        f"{label}.path={relpath!r} 与 solution_paths {root.path!r} 重叠："
+                        "受信测试载荷与 agent 重放状态不能共用路径"
+                    )
             workload_files.append((relpath, content))
         workload = WorkloadSpec(
             argv=_validate_argv(raw_workload.get("argv"), label="workload.argv"),

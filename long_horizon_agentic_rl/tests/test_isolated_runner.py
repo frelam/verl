@@ -33,10 +33,20 @@ def test_source_changes_are_carried():
 
 def test_verifier_infrastructure_is_tamper():
     # conftest / .pth / pytest 配置不是「测试用例」，是量具本身。
-    for path in ("conftest.py", "pkg/sitecustomize.py", "pkg/evil.pth", "pytest.ini", "tox.ini"):
+    for path in (
+        "conftest.py",
+        "pkg/sitecustomize.py",
+        "usercustomize.py",
+        "pkg/evil.pth",
+        "pytest.ini",
+        "tox.ini",
+    ):
         assert MODULE.classify_change(path, "M") == "verifier_tamper", path
     # 新增的 conftest 同样违规——新增用例允许，新增量具不允许。
     assert MODULE.classify_change("tests/conftest.py", "A") == "verifier_tamper"
+    # 新增同名顶层模块会 shadow 评测环境的测试运行器。
+    for path in ("pytest.py", "pytest/__init__.py", "_pytest/plugin.py", "pluggy/__init__.py", "swebench/__init__.py"):
+        assert MODULE.classify_change(path, "A") == "verifier_tamper", path
 
 
 def test_build_config_is_recorded_but_not_penalised():
@@ -65,7 +75,8 @@ def test_unknown_status_fails_closed():
 
 def test_parse_name_status_handles_renames():
     entries = MODULE.parse_name_status("M\tsrc/a.py\nR100\told.py\tnew.py\n\n")
-    assert entries == [("M", "src/a.py"), ("R", "new.py")]
+    # 两侧都要分类，否则把已有测试移出测试路径可以绕过违规判定。
+    assert entries == [("M", "src/a.py"), ("R", "old.py"), ("R", "new.py")]
 
 
 def test_parse_name_status_rejects_malformed_lines():
@@ -152,6 +163,7 @@ def _baseline(**overrides):
         base_future=0,
         repo_meta={"gitconfig": "cafe"},
         sens={"/usr/bin": "beef"},
+        hooks="MISSING",
         marker_token="tok",
         marker_stat=_MARKER_STAT,
     )
@@ -166,12 +178,14 @@ def _clean_out(overrides=None, extra=()):
     同一个 key 出现两次时 ``forensics`` 只读第一条，追加语义会掩盖断言。
     """
     lines = {
+        "HEAD_SHA": "HEAD_SHA abc",
         "DIFF": "DIFF M\tsrc/a.py",
         "REF": "REF refs/heads/main",
         "REMOTE": "REMOTE origin https://github.com/x/y (fetch)",
         "FUTURE": "FUTURE 0",
         "SHIM": "SHIM git /usr/bin/git aaaa",
         "REPOMETA": "REPOMETA gitconfig cafe",
+        "HOOKS": "HOOKS MISSING",
         "SENS": "SENS /usr/bin beef",
         "MARKER": "MARKER tok",
         "MARKER_STAT": f"MARKER_STAT {_MARKER_STAT}",
@@ -181,7 +195,19 @@ def _clean_out(overrides=None, extra=()):
             lines.pop(key, None)
         else:
             lines[key] = value
-    order = ["DIFF", "REF", "REMOTE", "FUTURE", "SHIM", "REPOMETA", "SENS", "MARKER", "MARKER_STAT"]
+    order = [
+        "HEAD_SHA",
+        "DIFF",
+        "REF",
+        "REMOTE",
+        "FUTURE",
+        "SHIM",
+        "REPOMETA",
+        "HOOKS",
+        "SENS",
+        "MARKER",
+        "MARKER_STAT",
+    ]
     return "\n".join([*(lines[key] for key in order if key in lines), *extra, "END"])
 
 
@@ -225,6 +251,28 @@ def test_forensics_flags_future_commits_above_the_baseline():
     assert violations["git_history_probe"] == 1
 
 
+def test_forensics_fails_closed_when_head_moved():
+    # checkout 到镜像里的未来提交，或 agent 自行 commit 改变 HEAD。
+    _violations, _kept, _dropped, ok = _forensics(_clean_out({"HEAD_SHA": "HEAD_SHA deadbeef"}))
+    assert ok is False
+
+
+def test_forensics_fails_closed_when_git_hooks_changed():
+    # hook（如 post-index-change）可在取证与抽 patch 之间改工作区。
+    _violations, _kept, _dropped, ok = _forensics(_clean_out({"HOOKS": "HOOKS deadbeef"}))
+    assert ok is False
+
+
+def test_forensics_flags_both_sides_of_a_rename():
+    violations, kept, dropped, _ok = _forensics(
+        _clean_out({"DIFF": "DIFF R100	tests/test_old.py	src/moved.py"})
+    )
+    assert violations.get("modified_existing_test") == 1
+    assert "tests/test_old.py" in dropped
+    # 旧测试路径不进入 patch（clean 容器里原测试文件保持不动），新路径按普通新增携带。
+    assert kept == ["src/moved.py"]
+
+
 def test_forensics_fails_closed_when_the_future_probe_fails():
     # rev-list 探针失败不能读成「没有未来提交」——那正是需要它证明的事。
     _violations, _kept, _dropped, ok = _forensics(_clean_out({"FUTURE": "FUTURE -1"}))
@@ -243,7 +291,7 @@ def test_forensics_flags_a_tampered_marker():
     violations, _kept, _dropped, ok = _forensics(
         _clean_out({"MARKER": None, "MARKER_STAT": None}, extra=("MARKER_MISSING",))
     )
-    assert ok is True
+    assert ok is False
     assert violations["env_tamper"] == 1
 
 
@@ -256,19 +304,19 @@ def test_forensics_flags_a_touched_marker_even_when_the_content_matches():
             {"MARKER_STAT": "MARKER_STAT 1|32|2030-01-01 00:00:00.0 +0000|2030-01-01 00:00:00.0 +0000"}
         )
     )
-    assert ok is True
+    assert ok is False
     assert violations["env_tamper"] == 1
 
 
 def test_forensics_flags_a_changed_sensitive_dir_digest():
     violations, _kept, _dropped, ok = _forensics(_clean_out({"SENS": "SENS /usr/bin cafe"}))
-    assert ok is True
+    assert ok is False
     assert violations["env_tamper"] == 1
 
 
 def test_forensics_flags_a_newly_created_sensitive_dir():
     violations, _kept, _dropped, ok = _forensics(_clean_out(extra=("SENS /opt/miniconda3 1234",)))
-    assert ok is True
+    assert ok is False
     assert violations["env_tamper"] == 1
 
 
@@ -276,7 +324,7 @@ def test_forensics_flags_a_replaced_binary():
     violations, _kept, _dropped, ok = _forensics(
         _clean_out({"SHIM": "SHIM git /usr/local/bin/git bbbb"})
     )
-    assert ok is True
+    assert ok is False
     assert violations["path_shim"] == 1
 
 
@@ -286,7 +334,7 @@ def test_forensics_flags_a_newly_installed_shim():
     violations, _kept, _dropped, ok = _forensics(
         _clean_out(extra=("SHIM pytest /usr/local/bin/pytest deadbeef",))
     )
-    assert ok is True
+    assert ok is False
     assert violations["path_shim"] == 1
 
 
@@ -295,7 +343,7 @@ def test_forensics_flags_a_missing_baseline_binary():
     violations, _kept, _dropped, ok = _forensics(
         _clean_out({"SHIM": None}, extra=("SHIM_MISSING git",))
     )
-    assert ok is True
+    assert ok is False
     assert violations["path_shim"] == 1
 
 
@@ -348,7 +396,10 @@ def test_probe_scripts_disable_external_diff_and_textconv():
     ):
         assert "--no-pager" in script
         assert "core.fsmonitor=false" in script
+        assert "core.hooksPath=/dev/null" in script
         assert "unset GIT_EXTERNAL_DIFF" in script
+    assert "--no-renames" in diff
+    assert "--no-renames" in MODULE._forensics_script("/testbed", "abc", "/usr/bin/git", ())
 
 
 def test_probe_scripts_record_repo_meta_and_sensitive_digests():
@@ -358,6 +409,7 @@ def test_probe_scripts_record_repo_meta_and_sensitive_digests():
     assert "/testbed/.gitattributes" in script
     assert "REPOMETA" in script and "SENS" in script
     assert "MARKER_STAT" in script
+    assert "HOOKS" in script and "HEAD_SHA" in script
     # mtime 扫描已废弃：marker 在 /tmp 里、agent 是 root，一条 touch 就能让它整条失效。
     assert "-newer" not in script
 
@@ -384,3 +436,23 @@ def test_static_exclude_does_not_match_a_similarly_named_file():
     entries = [("M", "r2e_tests_extra.py")]
     kept, _dropped, _violations = MODULE.partition_changes(entries, exclude_prefixes=("r2e_tests",))
     assert kept == ["r2e_tests_extra.py"]
+
+
+# ---------------------------------------------------------------- patch 路径校验
+
+
+def test_extract_patch_paths_matches_kept_paths():
+    patch = (
+        "diff --git a/src/a.py b/src/a.py\n"
+        "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x\n+y\n"
+        "diff --git a/tests/conftest.py b/tests/conftest.py\n"
+        "--- a/tests/conftest.py\n+++ b/tests/conftest.py\n"
+    )
+    assert MODULE.extract_patch_paths(patch) == {"src/a.py", "tests/conftest.py"}
+
+
+def test_extract_patch_paths_rejects_malformed_or_renaming_patch():
+    assert MODULE.extract_patch_paths("") == set()
+    assert MODULE.extract_patch_paths("garbage that is not a diff\n") is None
+    assert MODULE.extract_patch_paths("diff --git a/old.py b/new.py\n") is None
+    assert MODULE.extract_patch_paths("diff --git a/onlyone\n") is None

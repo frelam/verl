@@ -25,23 +25,32 @@ _RC_MARKER = "__OPEN_THOUGHTS_RC__="
 
 
 def _parse_markers(stdout: str) -> tuple[float | None, int | None, bool]:
+    """Parse only the wrapper's own marker section.
+
+    The wrapper prints the reward marker, then the rc marker, then up to 2 KiB of the
+    test log. The log contains agent-influenced output, so parsing must stop at the
+    first rc marker: nothing after it (the log) may override the wrapper's verdict,
+    and the first reward marker wins instead of the last.
+    """
     reward: float | None = None
     rc: int | None = None
     reward_seen = False
     for line in stdout.splitlines():
         line = line.strip()
         if line.startswith(_REWARD_MARKER):
-            reward_seen = True
-            raw = line[len(_REWARD_MARKER) :].strip()
-            try:
-                reward = float(raw)
-            except ValueError:
-                reward = None
+            if not reward_seen:
+                reward_seen = True
+                raw = line[len(_REWARD_MARKER) :].strip()
+                try:
+                    reward = float(raw)
+                except ValueError:
+                    reward = None
         elif line.startswith(_RC_MARKER):
             try:
                 rc = int(line[len(_RC_MARKER) :].strip())
             except ValueError:
                 rc = None
+            break
     return reward, rc, reward_seen
 
 

@@ -9,5 +9,5 @@ verifiers:
   open_thoughts_workload:
     version: "1.0.0"
     script: verifiers/open_thoughts_workload.py
-    sha256: d2694f893e27b7db8d635d63a0a3d68736339509a0bad9de75d87eeecde049e7
+    sha256: 8534d2d8c4f966486c822bb1b9cda38647476ad8c05c6852127ffa5f9aaa6357
 setups: {}

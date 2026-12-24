@@ -133,7 +133,9 @@ datasets:
     license: apache-2.0
     base_image: ""              # 必填: registry/...@sha256:<64hex>
     # base_images_file: configs/open_thoughts_images.yaml   # 可选: {task_id 或 dockerfile sha256: pinned image}
-    default_solution_paths: ["/app", "/workspace", "/root", "/home", "/srv", "/data"]
+    # /root、/home 故意不默认：整目录重放会把用户级启动钩子（sitecustomize/.pth）
+    # 和无关缓存带进受信测试容器。instruction 明确点到这些路径时推理会收窄到具体文件/目录。
+    default_solution_paths: ["/app", "/workspace", "/srv", "/data"]
     min_agent_timeout: 900      # hermes 需要 run_timeout > 600
     default_agent_timeout: 1800
     verifier_timeout: 120

@@ -434,7 +434,12 @@ def _nested_get(obj: Any, dotted: str) -> Any:
 
 
 def _under_roots(path: str, contract: tc.Contract) -> bool:
-    return any(tc.paths_overlap(path, root.path) and (path == root.path or path.startswith(root.path + "/")) for root in contract.solution_paths)
+    return any(path == root.path or path.startswith(root.path + "/") for root in contract.solution_paths)
+
+
+def _is_under(path: str, prefix: str) -> bool:
+    prefix = prefix.rstrip("/") or "/"
+    return path == prefix or path.startswith(prefix + "/")
 
 
 def _contract_to_dict(contract: tc.Contract) -> dict[str, Any]:
@@ -478,7 +483,13 @@ def _capture_state(
     container: str,
     contract: tc.Contract,
     limits: Any,
-) -> tuple[dict[str, tc.FileState], dict[str, bytes]]:
+) -> tuple[dict[str, tc.FileState], dict[str, bytes], dict[str, tc.FileState]]:
+    """Read declared solution_state via the Docker daemon.
+
+    Startup hooks (sitecustomize / conftest / .pth / rc files / site-packages) are
+    separated out of the replayable manifest so they can be dropped and reported,
+    never replayed into the clean evaluation container.
+    """
     results = []
     for root in contract.solution_paths:
         data = adapter.get_archive(container, root.path, max_bytes=limits.max_total_bytes * 2 + 1024 * 1024)
@@ -486,7 +497,18 @@ def _capture_state(
             results.append(({}, {}))
         else:
             results.append(tc.scan_archive(data, root, limits=limits))
-    return tc.merge_root_maps(contract.solution_paths, results)
+    manifest, contents = tc.merge_root_maps(contract.solution_paths, results)
+    hooks: dict[str, tc.FileState] = {}
+    kept_manifest: dict[str, tc.FileState] = {}
+    kept_contents: dict[str, bytes] = {}
+    for path, state in manifest.items():
+        if tc.is_replay_hook_path(path):
+            hooks[path] = state
+            continue
+        kept_manifest[path] = state
+        if path in contents:
+            kept_contents[path] = contents[path]
+    return kept_manifest, kept_contents, hooks
 
 
 def _apply_delta(
@@ -687,7 +709,7 @@ async def run_terminal_cleanroom(
             agent_container = await _resolve_agent_container(sandbox, adapter)
             if setup_script:
                 await _run_setup_in_sandbox(sandbox, setup_script, runtime.setup_timeout)
-            baseline, _ = _capture_state(adapter, agent_container, contract, runtime.limits)
+            baseline, _, baseline_hooks = _capture_state(adapter, agent_container, contract, runtime.limits)
             changes_before = adapter.changes(agent_container)
 
             agent_error = None
@@ -710,14 +732,26 @@ async def run_terminal_cleanroom(
                 if isinstance(info, Mapping):
                     agent_error = info.get("error")
 
-            final_manifest, final_contents = _capture_state(adapter, agent_container, contract, runtime.limits)
+            final_manifest, final_contents, final_hooks = _capture_state(
+                adapter, agent_container, contract, runtime.limits
+            )
+            new_hooks = sorted(
+                path for path, state in final_hooks.items() if baseline_hooks.get(path) != state
+            )
+            if new_hooks:
+                violations["verifier_tamper"] = violations.get("verifier_tamper", 0) + len(new_hooks)
+                dropped.extend(new_hooks)
             changes_after = adapter.changes(agent_container)
             agent_changes = sorted(changes_after - changes_before)
             for path in agent_changes:
-                if _under_roots(path, contract):
+                if _under_roots(path, contract) and not tc.is_replay_hook_path(path):
                     continue
+                if tc.is_replay_hook_path(path) and path in final_hooks:
+                    continue  # already reported through new_hooks
                 dropped.append(path)
-                if any(tc.paths_overlap(path, prefix) for prefix in runtime.protected_prefixes):
+                if tc.is_replay_hook_path(path):
+                    violations["verifier_tamper"] = violations.get("verifier_tamper", 0) + 1
+                if any(_is_under(path, prefix) for prefix in runtime.protected_prefixes):
                     violations["env_tamper"] = violations.get("env_tamper", 0) + 1
                     if posixpath.basename(path) in _SHIM_NAMES:
                         violations["path_shim"] = violations.get("path_shim", 0) + 1
@@ -741,7 +775,7 @@ async def run_terminal_cleanroom(
             adapter.start(clean_name)
             if setup_script:
                 _run_setup_in_container(adapter, clean_name, setup_script, runtime.setup_timeout)
-            clean_baseline, _ = _capture_state(adapter, clean_name, contract, runtime.limits)
+            clean_baseline, _, _ = _capture_state(adapter, clean_name, contract, runtime.limits)
             if clean_baseline != baseline:
                 diff_keys = sorted(set(clean_baseline) ^ set(baseline))[:10]
                 raise IntegrityError(
@@ -757,7 +791,7 @@ async def run_terminal_cleanroom(
                 final_contents,
                 limits=runtime.limits,
             )
-            clean_final, _ = _capture_state(adapter, clean_name, contract, runtime.limits)
+            clean_final, _, _ = _capture_state(adapter, clean_name, contract, runtime.limits)
             if clean_final != final_manifest:
                 mismatch = sorted(
                     {k for k in set(clean_final) | set(final_manifest) if clean_final.get(k) != final_manifest.get(k)}
@@ -773,8 +807,11 @@ async def run_terminal_cleanroom(
                 for relpath, content in contract.workload.files:
                     adapter.write_file(clean_name, "/" + relpath, content.encode("utf-8"))
             service_results: list[dict[str, Any]] = []
+            safe_env = {"PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
             for service in contract.services:
-                adapter.start_background(clean_name, list(service.argv), cwd=service.cwd, env=service.env)
+                adapter.start_background(
+                    clean_name, list(service.argv), cwd=service.cwd, env={**service.env, **safe_env}
+                )
                 service_results.append(
                     _wait_service_ready(
                         adapter,
@@ -792,7 +829,7 @@ async def run_terminal_cleanroom(
                     list(workload.argv),
                     timeout=workload.timeout,
                     cwd=workload.cwd,
-                    env=workload.env,
+                    env={**workload.env, **safe_env},
                     max_output_bytes=runtime.max_verifier_output_bytes,
                 )
                 workload_result = {

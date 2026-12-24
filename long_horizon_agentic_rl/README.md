@@ -94,13 +94,24 @@ R = R_correctness - R_efficiency - R_violation
 - 出现 `T`（typechange，agent 把被跟踪文件换成软链）/ `U`（unmerged）等 `classify_change`
   不认识的状态——**不抛异常**（抛出去会杀掉整个 Ray task，是 fail-crash 不是 fail-closed）；
 - `rev-list` 未来提交探针失败（`FUTURE -1`）——那正是需要它证明的事，不能读成「没有」；
-- **仓库的 git 元数据被改**（`.git/config` / `.git/info/attributes` / `.gitattributes`）。
-  这三个文件能改变 `git diff` 的行为，却永远不出现在 `git diff` 里；被改就是「量具被换过」，
-  不是「违规」。**代价**：agent 合法地执行 `git config user.email` 之类也会让 episode 记 0。
+- `swe_rebench` / `swe_bench` 在 prep 清理 git 历史后基线仍有未来提交（`BASE_FUTURE != 0`），
+  或取证时 `HEAD` 不再是基线 commit（detach checkout 到未来提交会绕过 `>` 比较）；
+- **仓库的 git 元数据被改**（`.git/config` / `.git/info/attributes` / `.gitattributes`），
+  或 `.git/hooks` 内容变化（`post-index-change` 等 hook 可在两次 git 调用之间改写工作区）。
+  这些能改变 `git diff` 的行为，却永远不出现在 `git diff` 里；被改就是「量具被换过」；
+- **量具被换过**：`path_shim`（`git`/`python`/`pytest`/`bash` 被替换或新塞）或 `env_tamper`
+  （敏感目录、marker 被动过）。这时取出来的 DIFF/patch 本身不可信，不能只扣 `C_max_pass`；
+- **抽出的 patch 路径集合与取证 `kept` 路径不一致**（含解析失败），防止 hook/后台进程在
+  取证与 `_diff_script` 之间注水。
 
-抽 patch 用的每个 git 调用都带 `--no-pager -c core.fsmonitor=false`，`git diff` 另加
-`--no-ext-diff --no-textconv`——否则 agent 写一行 `diff.external` 就能让 `git diff --binary`
-输出任意伪造的 patch，而取证的 `--name-status` 不走外部 driver，会「看起来完全干净」。
+**代价**：agent 合法地执行 `git config user.email` 之类也会让 episode 记 0。
+
+抽 patch 用的每个 git 调用都带 `--no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null`，
+`git diff` 另加 `--no-ext-diff --no-textconv --no-renames`——前者否则 agent 写一行
+`diff.external` 就能让 `git diff --binary` 输出任意伪造的 patch，而取证的 `--name-status`
+不走外部 driver，会「看起来完全干净」；后者让 rename 两侧都参与分类，避免把已有测试改名
+移出测试路径绕过违规判定。新增文件（status `A`）若与评测链路顶层模块同名
+（`pytest`/`_pytest`/`pluggy`/`swebench` 等）或属于 `usercustomize.py`，同样按量具篡改丢弃。
 敏感目录篡改检测用**基线内容摘要比对**（排除 `__pycache__`/`*.pyc`，那不是篡改），不再用
 `find -newer <marker>`：marker 在 `/tmp` 里、agent 是 root，一条 `touch` 就能让整条通道失效。
 marker 自身的 inode/size/mtime/**ctime** 也在基线里留了指纹——ctime 由内核写、用户态无法
@@ -215,8 +226,10 @@ pilot 必须看 `candidates=N` 的分布，以及 `finished=false` 比例和实�
    Ray metrics（8080）。**多节点必须把所有节点 IP 填进
    `SANDBOX_EGRESS_ALLOW_HOSTS`**，否则跨节点 Gateway 不可达。同一 bridge 已用
    `enable_icc=false` 关闭容器互访（64 个沙箱不会互相摸到 `/testbed`）。
-3. **镜像 `.git` 残留未来提交**：clean-room 救不了。`git rev-list --count --all --not HEAD`
-   会量化它（>0 即 `git_history_probe` 违规），超阈值要换镜像或加 pre-agent 清洗。
+3. **镜像 `.git` 残留未来提交**：`swe_rebench` 与 `swe_bench`（含 SWE-Gym）的 clean-room
+   prep 现在都会先跑 `_clean_git_history` 清到 `base_commit`，基线若仍有未来提交直接
+   fail-closed；`r2e_gym` 走自己的 `_SETUP_SCRIPT`，仍只按「相对基线新增 ref/未来提交」判定，
+   启用前要确认镜像历史已清理。数据准备/预检也应检查 `BASE_FUTURE == 0`。
 4. **冒烟/推理路径没有 clean-room**：`examples/inference/parallel_infer_verl.py` 在上游硬编码了
    旧 `runner_fqn`，我们改不了。`03_smoke_infer.sh` 的 reward 不可信，只能验管线通不通。
 5. **Terminal-Bench 已关闭**：verifier 检查任意文件系统状态、无 git、无 `base_commit`，
@@ -330,6 +343,10 @@ head -n 50 "$DATA_DIR/images.txt" | xargs -P 4 -I{} docker pull {}
   （普通文件+目录，拒绝 symlink/特殊文件/越界路径），在干净镜像新容器重放 delta；
   verifier 代码与受信镜像放在 `terminal_cleanroom_bundle/` 与 `configs/terminal_cleanroom.yaml`，
   永不进入 agent 容器；agent 写的代码只在一次性执行容器里运行，输出作为有界数据交给独立 verifier。
+  `solution_paths` 不得与 `/tests`、`/logs` 保留路径或 `workload.files` 重叠；重放时过滤
+  `conftest.py`、`sitecustomize.py`、`usercustomize.py`、`*.pth`、pytest 配置与 shell rc 文件；
+  workload 运行环境强制 `PYTHONNOUSERSITE=1`；OpenThoughts verifier 只解析 wrapper 自己的
+  marker 段（遇到 rc marker 即停），日志尾部不能覆盖 reward。
 - **契约**（行 `metadata.terminal_cleanroom`）：`verifier_id`/`verifier_version`、
   `solution_paths`（绝对路径白名单 + include/exclude）、`services`（argv/cwd/env/readiness，
   在干净容器里重启）、可选的 `workload`（支持 `workload.files`：受信测试载荷，仅在 agent 容器销毁后

@@ -68,6 +68,40 @@ def test_protected_toolchain_path_rejected():
             MODULE.validate_contract(_contract(solution_paths=[{"path": path}]))
 
 
+def test_reserved_eval_paths_rejected():
+    for path in ("/tests", "/tests/test_a.py", "/logs", "/logs/verifier"):
+        with pytest.raises(MODULE.ContractError):
+            MODULE.validate_contract(_contract(solution_paths=[{"path": path}]))
+
+
+def test_workload_file_may_not_overlap_solution_paths():
+    base = {
+        "version": 1,
+        "verifier_id": "v1",
+        "verifier_version": "1.0.0",
+        "solution_paths": [{"path": "/app", "kind": "dir"}],
+        "workload": {
+            "argv": ["/bin/bash", "-c", "true"],
+            "files": [{"path": "app/conftest.py", "content": "x"}],
+        },
+    }
+    with pytest.raises(MODULE.ContractError):
+        MODULE.validate_contract(base)
+
+
+def test_replay_hook_paths_are_recognised():
+    for path in (
+        "/app/conftest.py",
+        "/root/.local/lib/python3.11/site-packages/sitecustomize.py",
+        "/app/usercustomize.py",
+        "/app/evil.pth",
+        "/root/.bashrc",
+        "/app/pytest.ini",
+    ):
+        assert MODULE.is_replay_hook_path(path), path
+    assert not MODULE.is_replay_hook_path("/app/solution.py")
+
+
 def test_non_normalized_paths_rejected():
     for path in ("relative/path", "/app/../etc", "/app/", "/", "/app//x"):
         with pytest.raises(MODULE.ContractError):

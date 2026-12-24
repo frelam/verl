@@ -59,7 +59,7 @@ verifier_image: "{VERIFIER_IMAGE}"
 bundle_dir: ../terminal_cleanroom_bundle
 bundle_manifest: manifest.yaml
 allowed_base_images: ["{BASE_IMAGE}"]
-protected_prefixes: ["/usr/bin", "/usr/local/bin", "/opt", "/bin"]
+protected_prefixes: ["/usr/bin", "/usr/local/bin", "/opt", "/bin", "/etc/ld.so.preload"]
 limits:
   max_files: 100
   max_file_bytes: 1048576
@@ -119,6 +119,7 @@ class FakeAdapter:
         self.workload_result = workload_result
         self.containers: dict[str, dict[str, bytes]] = {"agent-c1": dict(initial_files)}
         self.writes: list[tuple[str, str, bytes]] = []
+        self.calls: list[tuple[str, list[str], dict]] = []
         self.counter = 0
 
     def resolve_container(self, identifier):
@@ -144,6 +145,7 @@ class FakeAdapter:
         self.containers.pop(container, None)
 
     def exec_container(self, container, argv, *, timeout=120.0, cwd=None, env=None, stdin_bytes=None, max_output_bytes=65536):
+        self.calls.append((container, list(argv), dict(env or {})))
         files = self.containers[container]
         if argv[:2] == ["mkdir", "-p"]:
             return ExecResult(0)
@@ -419,3 +421,64 @@ def test_workload_files_are_copied_into_the_clean_container(tmp_path):
     # The agent container must never receive the trusted verifier payload.
     assert all(container != "agent-c1" for container, _path, _content in test_writes)
     assert test_writes[0][2] == b"#!/bin/bash\necho 1\n"
+
+
+def test_replay_hooks_are_dropped_and_reported(tmp_path):
+    verifier = "import json; print(json.dumps({'resolved': 1, 'detail': '', 'checks': []}))\n"
+    infra = _make_infra(tmp_path, verifier)
+    adapter = FakeAdapter(
+        initial_files={"/app/solve.py": b"old\n"},
+        after_files={
+            "/app/solve.py": b"new\n",
+            "/app/conftest.py": b"import pytest\n",
+            "/app/evil.pth": b"import os\n",
+        },
+        changes={"/app/solve.py", "/app/conftest.py", "/app/evil.pth"},
+    )
+    result, _ = _run(FakeTask(adapter, _contract()), infra)
+    assert result["cleanroom_forensics_ok"] is True
+    assert "/app/conftest.py" not in result["cleanroom_carried_paths"]
+    assert "/app/evil.pth" not in result["cleanroom_carried_paths"]
+    assert "/app/solve.py" in result["cleanroom_carried_paths"]
+    assert result["cleanroom_violations"]["verifier_tamper"] >= 1
+    assert any("conftest.py" in entry for entry in result["cleanroom_dropped_paths"])
+    # 干净容器里也不能出现这些文件。
+    clean_names = {
+        path
+        for container, path, _content in adapter.writes
+        if container != "agent-c1"
+    }
+    assert "/app/conftest.py" not in clean_names
+    assert "/app/evil.pth" not in clean_names
+
+
+def test_ancestor_directory_change_does_not_trigger_protected_violation(tmp_path):
+    verifier = "import json; print(json.dumps({'resolved': 0, 'detail': '', 'checks': []}))\n"
+    infra = _make_infra(tmp_path, verifier)
+    adapter = FakeAdapter(
+        initial_files={"/etc/myapp/conf.ini": b"old\n"},
+        after_files={"/etc/myapp/conf.ini": b"new\n"},
+        changes={"/etc", "/etc/myapp", "/etc/myapp/conf.ini"},
+    )
+    contract = _contract(solution_paths=[{"path": "/etc/myapp", "kind": "dir"}])
+    result, _ = _run(FakeTask(adapter, contract), infra)
+    assert result["cleanroom_forensics_ok"] is True
+    assert "env_tamper" not in result["cleanroom_violations"]
+
+
+def test_workload_runs_with_user_site_disabled(tmp_path):
+    verifier = "import json; print(json.dumps({'resolved': 1}))\n"
+    infra = _make_infra(tmp_path, verifier)
+    adapter = FakeAdapter(
+        initial_files={"/app/a": b"1"},
+        after_files={"/app/a": b"2"},
+        changes={"/app/a"},
+        workload_result=ExecResult(0, b"", b""),
+    )
+    contract = _contract(workload={"argv": ["/bin/bash", "-c", "true"], "timeout": 10})
+    result, _ = _run(FakeTask(adapter, contract), infra)
+    assert result["cleanroom_forensics_ok"] is True
+    workload_calls = [
+        env for _container, argv, env in adapter.calls if argv[:3] == ["/bin/bash", "-c", "true"]
+    ]
+    assert workload_calls and workload_calls[0].get("PYTHONNOUSERSITE") == "1"
