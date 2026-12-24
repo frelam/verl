@@ -112,13 +112,15 @@ The rule-based branches above only read the final answer, so a trajectory can
 reach the right ``\\boxed{}`` through a broken or degenerate chain of thought.
 With ``reasoning_judge_enable=True`` every CORRECT-band row is additionally sent
 to a remote judge model (``reasoning_judge.py``: scoring prompt, reply parser,
-OpenAI-compatible client) that grades its ``<think>`` block on six process
-defects and charges a capped deduction (``reasoning_judge_max``, default 0.2)
-inside that band, floored at the correct-band floor.  Wrong / abstained rows are
-never judged, so their flat bands cannot move and ``答对 > 放弃 > 答错`` holds;
-the other in-band penalties are compressed by ``penalty_scale`` to make room.
-Judge failures charge 0.  Off by default -- the reward is then byte-identical
-to the behaviour above.
+OpenAI-compatible client) that returns a two-tier verdict on its ``<think>``
+block: ``broken`` (the reasoning does not establish the answer) scores the row
+as a WRONG answer -- the flat wrong band -- while ``valid`` charges a capped
+deduction (``reasoning_judge_max``, default 0.2) for the six behaviour
+dimensions, floored at the correct-band floor.  Wrong / abstained rows are never
+judged, so their flat bands cannot move and ``答对 > 放弃 > 答错`` holds; the
+other in-band penalties are compressed by ``penalty_scale`` to make room.  Judge
+failures produce no verdict.  Off by default -- the reward is then
+byte-identical to the behaviour above.
 """
 
 from __future__ import annotations
@@ -912,14 +914,18 @@ def compute_score(
 
     Reasoning judge (``reasoning_judge.py``): ``reasoning_judge_enable`` is the
     master switch.  When on, a remote judge model grades the ``<think>`` block of
-    every CORRECT-band row and a capped deduction (``reasoning_judge_max``,
-    default 0.2) is taken inside that band, floored at ``_CORRECT_FLOOR``; wrong
-    and abstained rows are never sent to the judge, so their flat bands (and the
-    答对 > 放弃 > 答错 ordering) cannot move.  To give the judge its own room the
-    other in-band penalties (loop / repetition, extra ``\\boxed{}``, response
-    thinking leak, length) are compressed by ``penalty_scale``.  Judge failures
-    charge 0.  Every sample then carries the ``judge_*`` aux keys -- uniform key
-    sets are a hard requirement of the reward-loop collation.
+    every CORRECT-band row and returns a two-tier verdict: ``broken`` (the chain
+    of thought does not establish the answer) scores the row as a WRONG answer,
+    i.e. the flat wrong band, and charges nothing extra; ``valid`` charges a
+    capped deduction (``reasoning_judge_max``, default 0.2) inside the correct
+    band, floored at ``_CORRECT_FLOOR``.  Wrong and abstained rows are never sent
+    to the judge, so their flat bands cannot move and ``答对 > 放弃 > 答错``
+    holds.  To give the in-band deduction its own room the other in-band
+    penalties (loop / repetition, extra ``\\boxed{}``, response thinking leak,
+    length) are compressed by ``penalty_scale``.  Judge failures produce no
+    verdict (no deduction, no demotion).  Every sample then carries the
+    ``judge_*`` aux keys -- uniform key sets are a hard requirement of the
+    reward-loop collation.
     """
     judge_config = _judge_config(
         enable=reasoning_judge_enable,
@@ -983,8 +989,14 @@ def compute_score(
 
     if judge_config.enabled:
         try:
+            # Only a "broken" verdict needs the wrong-band score, so it is built lazily.
             payload["score"], judge_aux = reasoning_judge.apply_judge_penalty(
-                judge_config, solution_str, extra_info, float(payload["score"]), _CORRECT_FLOOR
+                judge_config,
+                solution_str,
+                extra_info,
+                float(payload["score"]),
+                _CORRECT_FLOOR,
+                lambda: _repetition_adjusted(solution_str, 0.0, scale),
             )
             payload.update(judge_aux)
         except Exception:
