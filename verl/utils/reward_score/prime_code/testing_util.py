@@ -233,7 +233,13 @@ def run_test(in_outs, test=None, debug=False, timeout=15):
             raw_outputs = in_outs["outputs"][index]
             if which_type == CODE_TYPE.call_based:
                 inputs = [json.loads(line) for line in inputs.split("\n")]
-                in_outs["outputs"][index] = json.loads(in_outs["outputs"][index])
+                # Some stored test cases keep `outputs` as plain strings instead of JSON-encoded
+                # ones (e.g. "<br />", "Green and Blue died"). json.loads() then raises and the
+                # whole problem scores 0 for every submission; fall back to the raw string.
+                try:
+                    in_outs["outputs"][index] = json.loads(in_outs["outputs"][index])
+                except Exception:
+                    in_outs["outputs"][index] = raw_outputs
 
                 truncate_line_size = 300 // (raw_inputs.count("\n") + 1)
                 raw_inputs = "\n".join(
@@ -587,6 +593,20 @@ def stripped_string_compare(s1, s2):
     return s1 == s2
 
 
+class _StdinStringIO(StringIO):
+    """StringIO that also exposes `.buffer` (BytesIO), like a real sys.stdin.
+
+    Competitive-programming solutions routinely do `sys.stdin.buffer.read()`; the verifier patches
+    sys.stdin with a bare StringIO, so such a solution dies with
+    `AttributeError: '_io.StringIO' object has no attribute 'buffer'` and is scored 0.
+    """
+
+    def __init__(self, s=""):
+        super().__init__(s)
+        import io as _io
+        self.buffer = _io.BytesIO(s.encode() if isinstance(s, str) else s)
+
+
 def call_method(method, inputs):
     if isinstance(inputs, list):
         inputs = "\n".join(inputs)
@@ -597,7 +617,7 @@ def call_method(method, inputs):
 
     # @patch('builtins.input', side_effect=inputs.split("\n"))
     @patch("builtins.open", mock_open(read_data=inputs))
-    @patch("sys.stdin", StringIO(inputs))
+    @patch("sys.stdin", _StdinStringIO(inputs))
     @patch("sys.stdin.readline", lambda *args: next(inputs_line_iterator))
     @patch("sys.stdin.readlines", lambda *args: inputs.split("\n"))
     @patch("sys.stdin.read", lambda *args: inputs)
