@@ -769,7 +769,6 @@ def get_constant_schedule_with_warmup(
     optimizer: Optimizer,
     num_warmup_steps: int,
     last_epoch: int = -1,
-    zero_indexed_step: bool = True,
 ):
     """
     Create a constant LR schedule with a linear warmup phase.
@@ -778,17 +777,12 @@ def get_constant_schedule_with_warmup(
         optimizer (Optimizer): Wrapped optimizer.
         num_warmup_steps (int): Number of steps to ramp up the LR from 0 to initial value.
         last_epoch (int, optional): The index of the last epoch when resuming training. Defaults to -1.
-        zero_indexed_step (bool, optional): Whether the LR schedule uses 0-indexed steps. If True
-            (default), the first update runs at lr=0. If False, step counting starts at 1, so the
-            first ``num_warmup_steps`` updates carry ``1/num_warmup_steps .. 1.0`` of the base lr.
 
     Returns:
         LambdaLR: Scheduler that increases LR linearly during warmup, then holds it constant.
     """
 
     def lr_lambda(current_step):
-        if not zero_indexed_step:
-            current_step += 1
         if current_step < num_warmup_steps:
             return float(current_step) / float(max(1.0, num_warmup_steps))
         return 1.0
