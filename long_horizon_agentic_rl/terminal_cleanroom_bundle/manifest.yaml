@@ -1,0 +1,13 @@
+# 受信 verifier / initial_setup / workload bundle。
+#
+# 数据集行只引用 verifier_id + verifier_version / initial_setup_ref；
+# 可执行代码只允许放在本目录（随仓库审查），绝不进入 agent 镜像或 parquet。
+version: 1
+verifiers:
+  # OpenThoughts-Agent-v1-RL / Harbor 风格任务的通用 verifier：
+  # 只解析 workload 容器内 tests/test.sh 写出的 reward.txt 标记，不执行 agent 代码。
+  open_thoughts_workload:
+    version: "1.0.0"
+    script: verifiers/open_thoughts_workload.py
+    sha256: d2694f893e27b7db8d635d63a0a3d68736339509a0bad9de75d87eeecde049e7
+setups: {}

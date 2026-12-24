@@ -1,0 +1,54 @@
+# terminal_cleanroom 受信运行时配置（与数据集行分离：行里只放 verifier_id/setup 引用）。
+#
+# 安全边界：verifier 镜像、bundle、允许的基础镜像、上限全部来自这里，不来自 parquet。
+# 环境变量 TERMINAL_CLEANROOM_VERIFIER_IMAGE 可覆盖 verifier_image（集群上渲染运行时用）。
+version: 1
+
+# 必须按 digest 固定，例如 registry/terminal-cleanroom-verifier@sha256:<64hex>
+verifier_image: ""
+
+# 相对本文件所在目录（configs/）的路径
+bundle_dir: ../terminal_cleanroom_bundle
+bundle_manifest: manifest.yaml
+
+# 允许作为 agent base image 的镜像引用列表；必须带 @sha256: digest。
+# 空列表 = fail-closed（不允许任何 terminal_cleanroom 任务）。
+allowed_base_images: []
+
+# 这些前缀永远不属于 solution_paths（工具链/量具/内核接口）。
+protected_prefixes:
+  - /bin
+  - /sbin
+  - /lib
+  - /lib32
+  - /lib64
+  - /libx32
+  - /usr/bin
+  - /usr/sbin
+  - /usr/lib
+  - /usr/lib32
+  - /usr/lib64
+  - /usr/libexec
+  - /usr/local/bin
+  - /usr/local/sbin
+  - /usr/local/lib
+  - /opt
+  - /proc
+  - /sys
+  - /dev
+  - /run
+  - /var/run
+  - /etc/ld.so.preload
+  - /etc/ld.so.conf
+  - /etc/ld.so.conf.d
+
+limits:
+  max_files: 5000
+  max_file_bytes: 52428800        # 50 MiB
+  max_total_bytes: 268435456      # 256 MiB
+  max_paths: 64
+  max_archive_entries: 10000
+  max_verifier_output_bytes: 65536
+  service_start_timeout: 120
+  workload_timeout: 120
+  container_stop_timeout: 30

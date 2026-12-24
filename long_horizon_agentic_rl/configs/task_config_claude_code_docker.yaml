@@ -59,6 +59,15 @@
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+      # 显式关闭上下文压缩（所有 compaction 路径，含 auto/idle/manual）；
+      # 仅靠 AUTO_COMPACT_WINDOW >= MAX_CONTEXT_TOKENS 只是旧版本兜底。
+      DISABLE_AUTO_COMPACT: "1"
+      DISABLE_COMPACT: "1"
+      # 关闭 multi-agent / subagent：uni-agent 侧 enable_subagents=false 之外再设 CLI 环境兜底。
+      CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: "1"
+      CLAUDE_CODE_FORK_SUBAGENT: "0"
+      CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0"
+      CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS: "1"
   eval_timeout: 900
   prompt_template: &swe_claude_prompt
     - role: user
@@ -76,6 +85,9 @@
     runtime_timeout: 7200
     image_map:
       - from: "swebench/**"
+        to: "__SWE_BENCH_IMAGE_PREFIX__/**"
+      # SWE-Gym 的官方镜像前缀是 xingyaoww/sweb.eval.x86_64.*，同步到同一个私有镜像前缀下
+      - from: "xingyaoww/**"
         to: "__SWE_BENCH_IMAGE_PREFIX__/**"
     image_mounts:
       - image: "__CLAUDE_TOOL_IMAGE__"
@@ -100,6 +112,15 @@
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+      # 显式关闭上下文压缩（所有 compaction 路径，含 auto/idle/manual）；
+      # 仅靠 AUTO_COMPACT_WINDOW >= MAX_CONTEXT_TOKENS 只是旧版本兜底。
+      DISABLE_AUTO_COMPACT: "1"
+      DISABLE_COMPACT: "1"
+      # 关闭 multi-agent / subagent：uni-agent 侧 enable_subagents=false 之外再设 CLI 环境兜底。
+      CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: "1"
+      CLAUDE_CODE_FORK_SUBAGENT: "0"
+      CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0"
+      CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS: "1"
   eval_timeout: 900
   prompt_template: *swe_claude_prompt
 
@@ -136,6 +157,52 @@
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+      # 显式关闭上下文压缩（所有 compaction 路径，含 auto/idle/manual）；
+      # 仅靠 AUTO_COMPACT_WINDOW >= MAX_CONTEXT_TOKENS 只是旧版本兜底。
+      DISABLE_AUTO_COMPACT: "1"
+      DISABLE_COMPACT: "1"
+      # 关闭 multi-agent / subagent：uni-agent 侧 enable_subagents=false 之外再设 CLI 环境兜底。
+      CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: "1"
+      CLAUDE_CODE_FORK_SUBAGENT: "0"
+      CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0"
+      CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS: "1"
+
+# terminal_cleanroom：声明式产物重放（无 git）。image / prompt 来自 parquet 行，
+# 这里只补 provider、sidecar 与 agent；不要写 prompt_template。
+# 契约/solution_paths/services/verifier 引用在行 metadata.terminal_cleanroom 里，
+# verifier 代码与受信镜像在 configs/terminal_cleanroom.yaml + terminal_cleanroom_bundle/。
+- name: terminal_cleanroom
+  sandbox:
+    provider: docker
+    image_mounts:
+      - image: "__CLAUDE_TOOL_IMAGE__"
+        mount_path: /opt/claude-code
+    executable_paths:
+      claude: /opt/claude-code/bin/claude
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+      run_args: *sandbox_run_args
+  agent:
+    name: claude_code
+    max_turns: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    enable_web_tools: false
+    enable_subagents: false
+    disable_slash_commands: true
+    extra_env:
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+      # 显式关闭上下文压缩（所有 compaction 路径，含 auto/idle/manual）；
+      # 仅靠 AUTO_COMPACT_WINDOW >= MAX_CONTEXT_TOKENS 只是旧版本兜底。
+      DISABLE_AUTO_COMPACT: "1"
+      DISABLE_COMPACT: "1"
+      # 关闭 multi-agent / subagent：uni-agent 侧 enable_subagents=false 之外再设 CLI 环境兜底。
+      CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: "1"
+      CLAUDE_CODE_FORK_SUBAGENT: "0"
+      CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0"
+      CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS: "1"
 
 # R2E-Gym：镜像 namanjain12/<repo>_final:<commit>。
 # 注意：上游 task 的 _SETUP_SCRIPT 只是把 held-out 测试 **mv** 到 /root/r2e_tests、
@@ -174,6 +241,15 @@
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+      # 显式关闭上下文压缩（所有 compaction 路径，含 auto/idle/manual）；
+      # 仅靠 AUTO_COMPACT_WINDOW >= MAX_CONTEXT_TOKENS 只是旧版本兜底。
+      DISABLE_AUTO_COMPACT: "1"
+      DISABLE_COMPACT: "1"
+      # 关闭 multi-agent / subagent：uni-agent 侧 enable_subagents=false 之外再设 CLI 环境兜底。
+      CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: "1"
+      CLAUDE_CODE_FORK_SUBAGENT: "0"
+      CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0"
+      CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS: "1"
   setup_timeout: 600
   eval_timeout: 900
   prompt_template: &r2e_claude_prompt
@@ -217,6 +293,15 @@
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+      # 显式关闭上下文压缩（所有 compaction 路径，含 auto/idle/manual）；
+      # 仅靠 AUTO_COMPACT_WINDOW >= MAX_CONTEXT_TOKENS 只是旧版本兜底。
+      DISABLE_AUTO_COMPACT: "1"
+      DISABLE_COMPACT: "1"
+      # 关闭 multi-agent / subagent：uni-agent 侧 enable_subagents=false 之外再设 CLI 环境兜底。
+      CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: "1"
+      CLAUDE_CODE_FORK_SUBAGENT: "0"
+      CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0"
+      CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS: "1"
   eval_timeout: 3600
   prompt_template: *swe_claude_prompt
 
@@ -251,5 +336,14 @@
     extra_env:
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: "__MAX_CONTEXT_TOKENS__"
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: "__AUTO_COMPACT_WINDOW__"
+      # 显式关闭上下文压缩（所有 compaction 路径，含 auto/idle/manual）；
+      # 仅靠 AUTO_COMPACT_WINDOW >= MAX_CONTEXT_TOKENS 只是旧版本兜底。
+      DISABLE_AUTO_COMPACT: "1"
+      DISABLE_COMPACT: "1"
+      # 关闭 multi-agent / subagent：uni-agent 侧 enable_subagents=false 之外再设 CLI 环境兜底。
+      CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS: "1"
+      CLAUDE_CODE_FORK_SUBAGENT: "0"
+      CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0"
+      CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS: "1"
   eval_timeout: 900
   prompt_template: *swe_claude_prompt

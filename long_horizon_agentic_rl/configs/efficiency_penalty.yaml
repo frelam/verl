@@ -34,6 +34,11 @@ tasks: {}
 #     L_norm: 6000
 #     q_turns: 20
 #     N_norm: 8
+#   terminal_cleanroom:
+#     q_length: 12000
+#     L_norm: 4000
+#     q_turns: 12
+#     N_norm: 4
 #
 # The behavioral counters are read from TaskResult.extra_info by name. The
 # current built-in tasks do not all emit these counters, so absent values count

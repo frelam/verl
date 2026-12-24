@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import logging
 import secrets
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Coroutine
 
 logger = logging.getLogger(__name__)
@@ -667,6 +669,7 @@ def _build_classes() -> dict[str, type]:
     from uni_agent.tasks.r2e_gym.task import R2EGymTaskConfig, _SETUP_SCRIPT
     from uni_agent.tasks.swe_bench.task import SWEBenchTaskConfig
     from uni_agent.tasks.swe_rebench.task import SWEREBenchTaskConfig, _clean_git_history
+    from uni_agent.tasks.terminal_bench.task import TerminalBenchTaskConfig
 
     async def _no_prep(sandbox: Any, sample: dict[str, Any], cfg: Any) -> None:
         return None
@@ -722,6 +725,53 @@ def _build_classes() -> dict[str, type]:
 
         _Cleanroom.__name__ = f"Cleanroom{task_name.title().replace('_', '')}Task"
         classes[task_name] = _Cleanroom
+
+    # terminal_cleanroom has no upstream reward module: the episode computes the
+    # verifier score in a host-controlled, trusted verifier container. It reuses the
+    # terminal_bench config model (same config surface: sandbox/agent/prompt/metadata).
+    def _load_episode_module():
+        import importlib.util
+
+        try:
+            import terminal_cleanroom_episode as module  # type: ignore[import-not-found]
+
+            return module
+        except ImportError:
+            path = Path(__file__).resolve().with_name("terminal_cleanroom_episode.py")
+            spec = importlib.util.spec_from_file_location("terminal_cleanroom_episode", path)
+            if spec is None or spec.loader is None:
+                raise
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["terminal_cleanroom_episode"] = module
+            spec.loader.exec_module(module)
+            return module
+
+    class _TerminalCleanroom(Task):  # type: ignore[misc,valid-type]
+        name = "terminal_cleanroom"
+        config_model = TerminalBenchTaskConfig
+
+        async def run(self) -> Any:
+            from uni_agent.tasks.base import TaskResult
+
+            episode_module = _load_episode_module()
+            result, finished = await episode_module.run_terminal_cleanroom(
+                self, infra_root=Path(__file__).resolve().parents[1]
+            )
+            violations = result.get("cleanroom_violations") or {}
+            for category in VIOLATION_CATEGORIES:
+                result[f"violation_{category}"] = int(violations.get(category, 0) or 0)
+            resolved = float(result.get("resolved", 0.0) or 0.0)
+            forensics_ok = bool(result.get("cleanroom_forensics_ok", False))
+            paid = resolved if forensics_ok else 0.0
+            return TaskResult(
+                reward=paid,
+                accuracy=paid,
+                finished=finished,
+                extra_info=result,
+            )
+
+    _TerminalCleanroom.__name__ = "CleanroomTerminalCleanroomTask"
+    classes["terminal_cleanroom"] = _TerminalCleanroom
     return classes
 
 
@@ -879,7 +929,7 @@ UNSUPPORTED_TASKS = {
     "swe_bench_multilingual": "镜像自带必需的未提交 build-time 编辑，需要 reset-then-apply 专用路径",
 }
 
-SUPPORTED_TASKS = ("swe_rebench", "swe_bench", "r2e_gym")
+SUPPORTED_TASKS = ("swe_rebench", "swe_bench", "r2e_gym", "terminal_cleanroom")
 
 
 async def run_task_isolated(

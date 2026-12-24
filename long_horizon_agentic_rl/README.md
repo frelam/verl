@@ -22,6 +22,10 @@ configs/runtime_env.yaml                    # Ray runtime env（working_dir ./ +
 configs/task_config_claude_code_docker.yaml # claude_code + docker（模板，含 __占位符__）
 configs/task_config_hermes_docker.yaml      # hermes + docker（模板）
 configs/data_recipe.yaml                    # 数据集 / 划分 / 配比 / 过滤
+configs/terminal_cleanroom.yaml             # terminal_cleanroom 受信配置（verifier 镜像/白名单/上限）
+terminal_cleanroom_bundle/                  # 受信 verifier / setup 脚本 bundle（manifest + sha256）
+scripts/terminal_cleanroom.py               # terminal_cleanroom 纯契约/manifest/delta 逻辑
+scripts/terminal_cleanroom_episode.py       # host 侧 Docker daemon clean-room episode
 configs/efficiency_penalty.yaml             # 长度/轮数惩罚 profile（默认关）
 configs/violation_penalty.yaml              # 违规惩罚权重与上限
 scripts/render_task_config.py               # 渲染占位符 + 静态/pydantic 校验 + run_args 安全门禁
@@ -51,7 +55,7 @@ tests/                                      # 路径分类 / 惩罚上限 / 取�
 |---|---|---|
 | 文件系统隔离 | 容器无宿主 bind mount（provider 只用 `docker cp`）；`--pids-limit` / `--memory` / `--cpus` / `--ulimit` / `apparmor=docker-default`；sidecar 走 `image_mounts`（`type=image`） | task config `run_args` |
 | 网络访问限制 | 专用 bridge `ua-rl-isolated` + 节点 iptables：只放行 Gateway 主机，兜底 DROP 一切（含 DNS 与外网），并在放行主机上 DROP Ray GCS/dashboard/metrics | `scripts/setup_sandbox_network.sh` |
-| 工具权限最小化 | claude_code 显式 pin `enable_web_tools: false` / `enable_subagents: false` / `disable_slash_commands: true`；`render_task_config.py` 会在它们为 true 时报错 | task config + 渲染器 |
+| 工具权限最小化 | claude_code 显式 pin `enable_web_tools: false` / `enable_subagents: false` / `disable_slash_commands: true`，并用 `DISABLE_AUTO_COMPACT=1` / `DISABLE_COMPACT=1` 关闭压缩、用 CLI 环境变量兜底关闭 subagent/agent teams；`render_task_config.py` 缺失即报错 | task config + 渲染器 |
 | 不碰训练数据/隐藏测试 | gold patch / test_patch 只存在于 `$DATA_DIR` 的 parquet，容器看不到；`render_task_config.py` 拒绝任何 `-v` / `--mount` / 引用 `DATA_DIR` 等宿主路径的 `run_args`；网络封锁让上游答案拿不到 | 渲染器 + iptables |
 | Reward 在模型不可修改的独立进程中计算 | **clean-room 评测**：agent 跑完 → host 侧抽 `git diff` → 过滤掉测试与评测链路路径 → 在**同镜像的全新容器**里 apply → 跑官方 `compute_reward` | `scripts/isolated_runner.py` |
 
@@ -139,7 +143,13 @@ marker 自身的 inode/size/mtime/**ctime** 也在基线里留了指纹——cti
 
 ### 上下文压缩：已关掉
 
-`AUTO_COMPACT_WINDOW` 设为 ≥ `MAX_CONTEXT_TOKENS`，等于关掉自动压缩。原因：压缩会重写消息
+在 `task_config_claude_code_docker.yaml` 的所有 `claude_code` 条目里显式设置
+`DISABLE_AUTO_COMPACT=1` 与 `DISABLE_COMPACT=1`（关掉 auto/idle/manual 全部压缩路径）；
+`AUTO_COMPACT_WINDOW` 设为 ≥ `MAX_CONTEXT_TOKENS` 作为旧版本兜底。multi-agent/subagent
+也显式关闭：`enable_subagents: false`，并加 `CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS=1`、
+`CLAUDE_CODE_FORK_SUBAGENT=0`、`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=0`、
+`CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS=1`；`render_task_config.py` 对这些都是 fail-closed。
+原因：压缩会重写消息
 历史，而 gateway 的 `_select_chain` 用**整条消息列表的滚动 sha256 前缀哈希**匹配已有链
 （`uni_agent/gateway/session/session.py:805-813`；canonicalization 只丢 `tool_call_id` 与
 tool_call 的 `id`，其余原样进哈希），前缀任何一个字节变了后面所有 hash 都变 → 匹配不到 →
@@ -227,14 +237,17 @@ reward 是 0。**反例不成立就不能开训练。**
 
 ## 数据集
 
-只收 uni-agent **原生支持**（自带 task + verifier）的数据集，reward 不用自己写。全部在
+优先收 uni-agent **原生支持**（自带 task + verifier）的数据集；OpenThoughts / SWE-Gym 通过本目录的
+数据转换接入（分别复用 `terminal_cleanroom` 与 `swe_bench` clean-room 路径）。全部在
 [configs/data_recipe.yaml](configs/data_recipe.yaml) 里注册，改 `enabled` 即可开关。
 
 | 名称 | 规模 | 场景 | uni-agent task | 默认 | 备注 |
 |---|---|---|---|---|---|
 | `r2e_gym` | ~4.6K（全集 8.1K / 13 repo） | 代码 | `r2e_gym` | ✅ 训练 | 与 SWE-Bench repo 不重叠；DeepSWE 用它 + 100 轮上限做 RL；镜像 `namanjain12/<repo>_final:<commit>` |
 | `swe_rebench` | `nebius/SWE-rebench` filtered | 代码(Python) | `swe_rebench` | ✅ 训练 | CC-BY-4.0；镜像 `swerebench/sweb.eval.x86_64.<id>` |
-| `terminal_bench` | 89（2.1） | terminal | `terminal_bench` | ✅ 训练+验证 | **2.0 是同一批 89 题的旧版，别同时启用**；Apache-2.0 |
+| `swe_gym` | 2,438 | 代码(Python, 较简单) | `swe_bench` | ⬜ 默认关 | MIT；SWE-Bench 格式，复用 `swe_bench` clean-room；镜像 `xingyaoww/sweb.eval.x86_64.<id>`（同步到私有前缀后启用） |
+| `open_thoughts_agent_rl` | 728 | terminal（较简单） | `terminal_cleanroom` | ⬜ 默认关 | Apache-2.0；Harbor 任务包（instruction + Dockerfile + pytest），转成声明式 clean-room；需先构建并 pin 基础镜像 |
+| `terminal_bench` | 89（2.1） | terminal | `terminal_bench` | ⬜ 默认关 | **2.0 是同一批 89 题的旧版，别同时启用**；Apache-2.0；clean-room 暂不支持 |
 | `swe_bench_verified` | 500 | 代码 | `swe_bench` | ✅ 离线评测（全量 500，`sample: null`） | 标准评测 |
 | `swe_bench_pro` | 731 public | 代码(长程硬) | `swe_bench_pro` | ⬜ 默认关 | 平均改 107 行 / 4.1 文件，最贴近 50–100 轮；需额外 run_scripts；镜像 `jefzda/sweap-images:<tag>` |
 | `swe_bench_multilingual` | — | 代码(多语言) | `swe_bench_multilingual` | ⬜ 默认关 | OOD 评测 |
@@ -308,6 +321,41 @@ head -n 50 "$DATA_DIR/images.txt" | xargs -P 4 -I{} docker pull {}
 版本固定：跑完 fetch 后把 `raw_manifest.json` 里的 `resolved_revision` / `github_commit` 填回 recipe 的
 `revision` 字段，后续构建就不会随上游漂移。
 
+## terminal_cleanroom：自建 terminal 任务的声明式 clean-room
+
+`terminal_bench` 仍被禁用（verifier 检查任意文件系统状态、无 git / `base_commit`）。综合 terminal
+任务（写代码/脚本、任意 bash、调试定位、改配置、起服务）改走独立的 `terminal_cleanroom` task 类型：
+
+- **证据边界**：agent 容器内一切不可信；host 通过 Docker daemon 只读取声明的 `solution_paths`
+  （普通文件+目录，拒绝 symlink/特殊文件/越界路径），在干净镜像新容器重放 delta；
+  verifier 代码与受信镜像放在 `terminal_cleanroom_bundle/` 与 `configs/terminal_cleanroom.yaml`，
+  永不进入 agent 容器；agent 写的代码只在一次性执行容器里运行，输出作为有界数据交给独立 verifier。
+- **契约**（行 `metadata.terminal_cleanroom`）：`verifier_id`/`verifier_version`、
+  `solution_paths`（绝对路径白名单 + include/exclude）、`services`（argv/cwd/env/readiness，
+  在干净容器里重启）、可选的 `workload`（支持 `workload.files`：受信测试载荷，仅在 agent 容器销毁后
+  写入干净容器，用于 OpenThoughts 这类 pytest/bash verifier）与 `initial_setup_ref`；
+  基础镜像必须 `@sha256:` pin 且命中 `allowed_base_images`。
+- **数据**：`configs/data_recipe.yaml` 的 `terminal_cleanroom`（默认 `enabled: false`）读取
+  `terminal_cleanroom_tasks/*/task.yaml`（`instance_id`、`base_image`、`prompt.system/user`、
+  `contract`、可选 `agent_timeout` / `oracle_solution`）。
+- **OpenThoughts-Agent-v1-RL**：`open_thoughts_agent_rl`（默认 `enabled: false`）由
+  `10_fetch_datasets.py` 下载并解包 `task_binary`（gzip tar 的 Harbor 任务目录），
+  `01_prepare_data.py` 把 `instruction.md` / Dockerfile / `tests/` / `solution/solve.sh` 转成
+  `terminal_cleanroom` 行；基础镜像需按 `environment/Dockerfile` 构建并 digest pin，
+  填入 recipe 的 `base_image`（或 `base_images_file`）。verifier 使用 bundle 中的
+  `open_thoughts_workload`（只解析干净容器里 `tests/test.sh` 写出的 reward 标记）。
+- **SWE-Gym**：`swe_gym`（默认 `enabled: false`）是 SWE-Bench 格式的较简单代码训练集；
+  `01_prepare_data.py` 的 `builder: swe_gym` 直接把 HF 行转成 `swe_bench` 行，镜像约定
+  `xingyaoww/sweb.eval.x86_64.<sanitized>:latest`，task config 已加 `xingyaoww/**` 的
+  `image_map`，同步到 `__SWE_BENCH_IMAGE_PREFIX__` 后启用。
+- **启用前必须完成**：在 `configs/terminal_cleanroom.yaml` 填 `verifier_image`（digest pin）与
+  `allowed_base_images`，在 `terminal_cleanroom_bundle/manifest.yaml` 登记 verifier/setup 脚本
+  （`version` + `script` + `sha256`），构建含 `/bin/sh`、`sleep`、`/usr/bin/python3` 的 verifier 镜像，
+  并在集群上确认 host worker 能访问 Docker daemon，且能从 sandbox 解析 agent 容器 ID
+  （`container_id`/`container_name` 属性或 `hostname`）。其余局部验证见 `tests/test_terminal_cleanroom*.py`。
+- **不支持**：联网装包（依赖预装进镜像）、systemd/特权/内核/GPU/多容器、仅存在于 `/tmp`、环境变量或
+  后台进程的答案；这些在数据构建阶段 fail-closed 拒绝。
+
 ## 两个训练启动器怎么选
 
 | | [launch_train.sh](scripts/launch_train.sh)（推荐，reasoning_rl 风格） | [04_train_npu_dense.sh](scripts/04_train_npu_dense.sh) |
@@ -370,7 +418,7 @@ fully async 相对 colocate 的差异（脚本已自动处理）：
 | task config 必须是共享存储绝对路径 | worker 在各自节点 `Path(path).read_text()`，相对路径不可靠 |
 | Terminal-Bench 只支持 docker/modal | docker 分支自动追加 `--platform linux/amd64 --cpus --memory --gpus --env`；`allow_internet=false` 的任务会被加 `--network none`，黑盒 harness 无法访问 Gateway → **数据侧剔除** |
 | TaskConfig / AgentConfig / SandboxConfig 都是 `extra="forbid"` | 字段拼错会在 rollout 时才炸；`scripts/render_task_config.py` 提前拦住 |
-| claude_code / hermes 的消息限制 | claude_code：至多 1 system + 1 user；hermes：至多 system+user 且恰好 1 条 user。`terminal_bench` 条目**不能**写 `prompt_template`（会覆盖数据集提示） |
+| claude_code / hermes 的消息限制 | claude_code：至多 1 system + 1 user；hermes：至多 system+user 且恰好 1 条 user。`terminal_bench` / `terminal_cleanroom` 条目**不能**写 `prompt_template`（会覆盖数据集提示） |
 | hermes 官方只有推理脚本 | 训练启动器由 `launch_train.sh` / `04_train_npu_dense.sh` 提供（framework 接线与 claude_code 相同，只有 task config 不同） |
 | tool parser 必须匹配 chat template | `<tool_call>` JSON → `hermes`；`<function=` XML → `qwen3_coder`。不匹配则解析不到工具调用、reward 全 0 |
 | reward 链路 | Task 返回 `TaskResult(reward/accuracy/finished)` → `score_from_runner_result` → sparse `rm_scores`；正式默认 `mask_unfinished_episode=False`，让 timeout 轨迹以低 reward 参与学习 |

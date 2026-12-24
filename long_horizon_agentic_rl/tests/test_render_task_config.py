@@ -192,3 +192,42 @@ def test_expected_network_requires_the_env_var():
     finally:
         if saved is not None:
             os.environ["SANDBOX_NETWORK"] = saved
+
+
+def test_claude_code_requires_explicit_compaction_and_subagent_disables():
+    good = {
+        "name": "claude_code",
+        "enable_web_tools": False,
+        "enable_subagents": False,
+        "extra_env": {
+            "DISABLE_AUTO_COMPACT": "1",
+            "DISABLE_COMPACT": "1",
+            "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS": "1",
+            "CLAUDE_CODE_FORK_SUBAGENT": "0",
+            "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "0",
+            "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1",
+        },
+    }
+    MODULE._validate_agent_permissions("ok", good)
+    for key in (
+        "DISABLE_AUTO_COMPACT",
+        "DISABLE_COMPACT",
+        "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS",
+        "CLAUDE_CODE_FORK_SUBAGENT",
+        "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+        "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS",
+    ):
+        bad = {**good, "extra_env": {k: v for k, v in good["extra_env"].items() if k != key}}
+        try:
+            MODULE._validate_agent_permissions("bad", bad)
+        except MODULE.ConfigError:
+            pass
+        else:
+            raise AssertionError(f"missing {key} must fail closed")
+    bad_subagents = {**good, "enable_subagents": True}
+    try:
+        MODULE._validate_agent_permissions("bad", bad_subagents)
+    except MODULE.ConfigError:
+        pass
+    else:
+        raise AssertionError("enable_subagents=true must fail closed")

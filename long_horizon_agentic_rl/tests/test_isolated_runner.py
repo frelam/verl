@@ -367,7 +367,7 @@ def test_probe_scripts_record_repo_meta_and_sensitive_digests():
 
 def test_unsupported_tasks_are_declared():
     assert "terminal_bench" in MODULE.UNSUPPORTED_TASKS
-    assert set(MODULE.SUPPORTED_TASKS) == {"swe_rebench", "swe_bench", "r2e_gym"}
+    assert set(MODULE.SUPPORTED_TASKS) == {"swe_rebench", "swe_bench", "r2e_gym", "terminal_cleanroom"}
     assert not set(MODULE.SUPPORTED_TASKS) & set(MODULE.UNSUPPORTED_TASKS)
 
 

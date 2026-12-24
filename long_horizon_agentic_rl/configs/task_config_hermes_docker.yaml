@@ -83,6 +83,9 @@
     image_map:
       - from: "swebench/**"
         to: "__SWE_BENCH_IMAGE_PREFIX__/**"
+      # SWE-Gym 的官方镜像前缀是 xingyaoww/sweb.eval.x86_64.*，同步到同一个私有镜像前缀下
+      - from: "xingyaoww/**"
+        to: "__SWE_BENCH_IMAGE_PREFIX__/**"
     image_mounts:
       - image: "__HERMES_TOOL_IMAGE__"
         mount_path: /opt/hermes
@@ -138,6 +141,31 @@
     # image_map:
     #   - from: "<公网镜像前缀>/**"
     #     to: "__REGISTRY__/terminal-bench/**"
+  agent:
+    name: hermes
+    max_iterations: __MAX_TURNS__
+    run_timeout: __AGENT_RUN_TIMEOUT__
+    terminal_timeout: 600
+    tool_python: /opt/hermes/bin/python
+    runner_script: /opt/hermes/bin/run_hermes.py
+    approval_mode: "off"
+    sampling_params_override:
+      temperature: 0.8
+      top_p: 0.9
+      max_tokens_per_turn: __MAX_TOKENS_PER_TURN__
+
+# terminal_cleanroom：声明式产物重放，同 terminal_bench 形状；不要写 prompt_template，也不要覆盖 PATH。
+- name: terminal_cleanroom
+  sandbox:
+    provider: docker
+    image_mounts:
+      - image: "__HERMES_TOOL_IMAGE__"
+        mount_path: /opt/hermes
+    sandbox_kwargs:
+      pull_policy: missing
+      pull_timeout: 1800
+      start_timeout: 900
+      run_args: *sandbox_run_args
   agent:
     name: hermes
     max_iterations: __MAX_TURNS__

@@ -435,6 +435,10 @@ try:
                     if lower <= changed_lines < upper:
                         extra_info["efficiency_difficulty"] = f"{lower}-{upper if upper < 10**9 else 'inf'}"
                         break
+            if "efficiency_difficulty" not in extra_info:
+                tc_meta = metadata.get("terminal_cleanroom")
+                if isinstance(tc_meta, dict) and isinstance(tc_meta.get("difficulty"), str) and tc_meta["difficulty"]:
+                    extra_info["efficiency_difficulty"] = tc_meta["difficulty"]
             return await super().run_single(data)
 
 except ImportError:  # Importing the pure penalty helper does not require VERL.

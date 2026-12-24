@@ -145,6 +145,22 @@ def main() -> int:
             break
 
     # ---------------------------------------------------------------- 分布门禁
+    infra_root = Path(args.infra_root)
+    tc_rows = [
+        row
+        for row in train_rows + val_rows
+        if str(prep._task_of(row)["name"]) == "terminal_cleanroom"
+    ]
+    if tc_rows:
+        try:
+            episode, runtime = prep._terminal_cleanroom_runtime(infra_root)
+            episode.verify_runtime_ready(runtime)
+            for row in tc_rows:
+                prep.validate_terminal_cleanroom_row(
+                    row, infra_root=infra_root, episode=episode, runtime=runtime
+                )
+        except Exception as exc:  # noqa: BLE001
+            fail(f"terminal_cleanroom 受信配置/契约校验失败: {exc}")
     recipe_path = (
         Path(args.recipe).expanduser() if args.recipe else Path(args.infra_root) / "configs" / "data_recipe.yaml"
     )

@@ -69,6 +69,7 @@ TASK_EXTRA_KEYS = {
     "swe_bench_multilingual": {"run_oracle_solution", "eval_timeout"},
     "r2e_gym": {"run_oracle_solution", "setup_timeout", "eval_timeout"},
     "terminal_bench": {"run_oracle_solution"},
+    "terminal_cleanroom": {"run_oracle_solution"},
 }
 
 # 各 task 的 prompt_template 允许引用的 metadata 字段（来自各自 preprocess.py）
@@ -79,6 +80,7 @@ TEMPLATE_FIELDS = {
     "swe_bench_multilingual": {"problem_statement"},
     "r2e_gym": {"problem_statement"},
     "terminal_bench": set(),
+    "terminal_cleanroom": set(),
 }
 
 AGENT_MESSAGE_LIMITS = {
@@ -241,10 +243,27 @@ def _validate_agent_permissions(name: str, agent: dict[str, Any]) -> None:
     """Black-box harness 固定 bypassPermissions，所以能关的工具必须显式关掉。"""
     if agent.get("name") != "claude_code":
         return
-    if agent.get("enable_web_tools"):
-        raise ConfigError(f"[{name}] claude_code 的 enable_web_tools 必须为 false（WebFetch/WebSearch 会拿到上游答案）")
-    if agent.get("enable_subagents"):
-        raise ConfigError(f"[{name}] claude_code 的 enable_subagents 必须为 false")
+    if agent.get("enable_web_tools") is not False:
+        raise ConfigError(f"[{name}] claude_code 的 enable_web_tools 必须显式设为 false（WebFetch/WebSearch 会拿到上游答案）")
+    if agent.get("enable_subagents") is not False:
+        raise ConfigError(f"[{name}] claude_code 的 enable_subagents 必须显式设为 false（关闭 multi-agent）")
+    extra_env = agent.get("extra_env") or {}
+    if not isinstance(extra_env, dict):
+        raise ConfigError(f"[{name}] claude_code 的 extra_env 必须是 mapping")
+    required = {
+        "DISABLE_AUTO_COMPACT": "1",
+        "DISABLE_COMPACT": "1",
+        "CLAUDE_CODE_DISABLE_EXPLORE_PLAN_AGENTS": "1",
+        "CLAUDE_CODE_FORK_SUBAGENT": "0",
+        "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "0",
+        "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1",
+    }
+    for key, expected in required.items():
+        actual = extra_env.get(key)
+        if actual is None or str(actual).strip() != expected:
+            raise ConfigError(
+                f"[{name}] claude_code 的 extra_env.{key} 必须为 {expected!r}（关闭上下文压缩 / multi-agent）"
+            )
 
 
 def _require_env(name: str) -> str:
@@ -353,8 +372,10 @@ def static_validate(entries: list[dict[str, Any]], host_paths: list[str] | None 
 
         template = entry.get("prompt_template")
         if template is not None:
-            if name == "terminal_bench":
-                raise ConfigError("[terminal_bench] 不要写 prompt_template（会覆盖数据集自带的 system+user）")
+            if name in {"terminal_bench", "terminal_cleanroom"}:
+                raise ConfigError(
+                    f"[{name}] 不要写 prompt_template（会覆盖数据集自带的 system+user）"
+                )
             if len(template) > limits["max_messages"]:
                 raise ConfigError(f"[{name}] {agent_name} 至多 {limits['max_messages']} 条模板消息")
             users = sum(1 for m in template if m.get("role") == "user")

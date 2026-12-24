@@ -49,6 +49,26 @@ datasets:
     max_share: 0.45
     note: "真实 PR + 人工 issue；镜像 swerebench/sweb.eval.x86_64.<id>"
 
+  # SWE-Gym：2,438 个 SWE-Bench 格式训练题（MIT，11 个 repo，比 Verified 简单），复用
+  # swe_bench task + clean-room git diff 路径。镜像命名约定：
+  #   xingyaoww/sweb.eval.x86_64.<instance_id.lower().replace("__", "_s_")>:latest
+  # task_config 的 swe_bench 条目已把 xingyaoww/** 映射到 __SWE_BENCH_IMAGE_PREFIX__/**；
+  # 启用前需把 SWE-Gym 镜像同步到该私有前缀。默认关闭，确认镜像可用后再打开。
+  swe_gym:
+    enabled: false
+    kind: hf
+    builder: swe_gym
+    repo_id: SWE-Gym/SWE-Gym
+    split: train
+    revision: null
+    task: swe_bench
+    role: train
+    license: mit
+    max_instances: null
+    repeat: 1
+    max_share: 0.45
+    note: "SWE-Bench 格式的较简单代码训练集；复用 swe_bench clean-room"
+
   # V2 schema 与 V1 不同（image_name 字段、install 从字符串变列表、多了 meta.llm_metadata），
   # uni-agent 的 swe_rebench task 未验证能吃；先跑 fetch 看 schema，再决定是否写自定义 builder。
   swe_rebench_v2:
@@ -93,6 +113,52 @@ datasets:
     # 用来把 terminal 提升到约 8--12% 的混合比例，实际占比以 data_report 为准。
     repeat: 10
     max_share: 0.15
+
+  # ---------------------------------------------------------------- 训练：OpenThoughts（Harbor 任务包 -> terminal_cleanroom）
+  # 来源：open-thoughts/OpenThoughts-Agent-v1-RL（Apache-2.0，728 题，nl2bash verified）。
+  # parquet 的 task_binary 是 gzip tar 的 Harbor 任务目录（instruction.md / task.toml /
+  # environment/Dockerfile / tests/test.sh / solution/solve.sh）；10_fetch_datasets.py 解包，
+  # 01_prepare_data.py 转成 terminal_cleanroom 行（tests 作为受信 workload.files 只在 agent
+  # 容器销毁后写入干净容器，agent 看不到；verifier 用 bundle 里的 open_thoughts_workload）。
+  # 启用前必须：构建 environment/Dockerfile 对应的基础镜像并 @sha256 固定，填入 base_image
+  # （或 base_images_file 按 task_id / Dockerfile sha256 映射），并把该 digest 加入
+  # configs/terminal_cleanroom.yaml 的 allowed_base_images；同时填好 verifier_image。
+  open_thoughts_agent_rl:
+    enabled: false
+    kind: open_thoughts
+    repo_id: open-thoughts/OpenThoughts-Agent-v1-RL
+    revision: null
+    task: terminal_cleanroom
+    role: train
+    license: apache-2.0
+    base_image: ""              # 必填: registry/...@sha256:<64hex>
+    # base_images_file: configs/open_thoughts_images.yaml   # 可选: {task_id 或 dockerfile sha256: pinned image}
+    default_solution_paths: ["/app", "/workspace", "/root", "/home", "/srv", "/data"]
+    min_agent_timeout: 900      # hermes 需要 run_timeout > 600
+    default_agent_timeout: 1800
+    verifier_timeout: 120
+    max_verifier_timeout: 600
+    max_instances: null
+    repeat: 1
+    max_share: 0.20
+    note: "较简单 terminal 任务：代码/脚本、bash、文件与数据处理；声明式 clean-room 重放"
+
+  # ---------------------------------------------------------------- 训练：terminal_cleanroom（自建）
+  # 声明式产物状态 clean-room：solution_paths 被 host 侧 Docker daemon 采集并重放到干净容器，
+  # verifier 只在受信 verifier 容器里运行。任务文件在 local_dir/*/task.yaml（每题目录一份），
+  # 运行前必须在 configs/terminal_cleanroom.yaml 配置 verifier_image / allowed_base_images，
+  # 并在 terminal_cleanroom_bundle/manifest.yaml 登记 verifier/setup 脚本。
+  terminal_cleanroom:
+    enabled: false
+    kind: terminal_cleanroom
+    local_dir: terminal_cleanroom_tasks
+    task: terminal_cleanroom
+    role: train                 # 只能用 train / eval（role=both 仍是 terminal_bench 专用）
+    license: null               # 自建任务，无上游许可问题
+    max_instances: null
+    repeat: 1
+    max_share: 0.20
+    note: "综合 terminal 操作：代码/脚本、bash、诊断、配置、服务；无 git、声明式状态重放"
 
   # ---------------------------------------------------------------- 外部基准（分布不同，单独报告）
   swe_bench_verified:

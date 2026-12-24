@@ -21,10 +21,14 @@ reward 不在这里做：各数据集 verifier 由 uni-agent task 在 sandbox �
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
+import posixpath
 import random
+import re
+import shlex
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -48,6 +52,670 @@ DIFFICULTY_BUCKETS = ((0, 10), (10, 50), (50, 200), (200, 500), (500, 10**9))
 
 class DataError(RuntimeError):
     pass
+
+
+# ------------------------------------------------------------------------------------
+# OpenThoughts-Agent-v1-RL（Harbor 任务包）转换
+# ------------------------------------------------------------------------------------
+
+_OPEN_THOUGHTS_DEFAULT_SOLUTION_PATHS = ("/app", "/workspace", "/root", "/home", "/srv", "/data")
+_OPEN_THOUGHTS_PROMPT_FILES = ("instruction.md", "INSTRUCTION.md", "instruction.txt")
+_OPEN_THOUGHTS_TESTS_DIRS = ("tests", "__TESTS")
+_OPEN_THOUGHTS_SOLUTION_DIRS = ("solution", "__SOLUTION")
+_OPEN_THOUGHTS_TEST_SCRIPTS = ("test.sh", "run_tests.sh", "run.sh")
+_ABS_PATH_RE = re.compile(r"(?<![\w./:-])/(?:[A-Za-z0-9_.+-]+(?:/[A-Za-z0-9_.+-]+)*)")
+
+
+def _first_existing(base: Path, names: tuple[str, ...]) -> Path | None:
+    for name in names:
+        candidate = base / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _first_existing_dir(base: Path, names: tuple[str, ...]) -> Path | None:
+    for name in names:
+        candidate = base / name
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _read_task_toml(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        import tomllib
+    except ImportError:  # pragma: no cover - Python < 3.11
+        return {}
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DataError(f"无法解析 {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise DataError(f"{path}: task.toml 必须是 mapping")
+    return data
+
+
+def _task_toml_timeout(data: dict[str, Any], section: str, default: float) -> float:
+    block = data.get(section)
+    if isinstance(block, dict):
+        for key in ("timeout_sec", "timeout_seconds", "timeout"):
+            value = block.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                return float(value)
+    return float(default)
+
+
+def _dockerfile_workdir(text: str) -> str | None:
+    current = "/"
+    found = False
+    for match in re.finditer(r"(?im)^\s*WORKDIR\s+([^\s#]+)", text):
+        value = match.group(1).strip().strip("\"'")
+        if not value:
+            continue
+        if value.startswith("/"):
+            current = posixpath.normpath(value)
+        else:
+            current = posixpath.normpath(posixpath.join(current, value))
+        found = True
+    if not found or current in {"/", "/."} or not current.startswith("/"):
+        return None
+    return current
+
+
+def _looks_like_file_path(path: str) -> bool:
+    base = posixpath.basename(path)
+    return "." in base and not base.startswith(".")
+
+
+def _ot_root_for_path(
+    norm: str,
+    *,
+    protected: list[str],
+    paths_overlap: Any,
+) -> tuple[str, str] | None:
+    if not norm.startswith("/") or norm == "/":
+        return None
+    if any(paths_overlap(norm, prefix) for prefix in protected):
+        return None
+    if norm.startswith("/etc/"):
+        if (
+            paths_overlap(norm, "/etc/ld.so.preload")
+            or paths_overlap(norm, "/etc/ld.so.conf")
+            or paths_overlap(norm, "/etc/ld.so.conf.d")
+        ):
+            return None
+        if posixpath.dirname(norm) == "/etc":
+            kind = "file" if _looks_like_file_path(norm) or norm in {
+                "/etc/hosts",
+                "/etc/hostname",
+                "/etc/resolv.conf",
+                "/etc/fstab",
+                "/etc/passwd",
+                "/etc/group",
+                "/etc/crontab",
+            } else "dir"
+            return norm, kind
+        parent = posixpath.dirname(norm)
+        if parent in {"/etc", "/"} or any(paths_overlap(parent, prefix) for prefix in protected):
+            return None
+        return (parent if _looks_like_file_path(norm) else norm), "dir"
+    for base in (
+        "/app",
+        "/workspace",
+        "/root",
+        "/home",
+        "/srv",
+        "/data",
+        "/mnt",
+        "/tmp",
+        "/var/tmp",
+        "/var/log",
+        "/var/www",
+    ):
+        if norm == base or norm.startswith(base + "/"):
+            return base, "dir"
+    if norm.startswith("/var/lib/"):
+        parts = norm.split("/")
+        if len(parts) >= 5:
+            return "/".join(parts[:4]), "dir"
+        return norm, "dir"
+    parent = posixpath.dirname(norm)
+    if _looks_like_file_path(norm) and parent not in {"/", ""}:
+        if any(paths_overlap(parent, prefix) for prefix in protected):
+            return None
+        return parent, "dir"
+    return norm, "dir"
+
+
+def _merge_solution_roots(
+    candidates: list[tuple[str, str]],
+    *,
+    protected: list[str],
+    paths_overlap: Any,
+) -> list[dict[str, Any]]:
+    """Coalesce inferred roots into non-overlapping declared solution_paths."""
+    items = sorted(
+        {item for item in candidates if item[0] and item[0] != "/"},
+        key=lambda item: (item[0].count("/"), item[1] != "dir", item[0]),
+    )
+    kept: list[tuple[str, str]] = []
+    for root, kind in items:
+        if any(paths_overlap(root, prefix) for prefix in protected):
+            continue
+        skip = False
+        replacement: list[tuple[str, str]] = []
+        for existing, existing_kind in kept:
+            if existing == root:
+                if existing_kind == "dir" or kind == "file":
+                    skip = True
+                else:
+                    # existing is a file and the new root is a covering directory
+                    continue
+                break
+            if kind == "dir" and existing.startswith(root + "/"):
+                continue
+            if existing_kind == "dir" and root.startswith(existing + "/"):
+                skip = True
+                break
+            replacement.append((existing, existing_kind))
+        if skip:
+            continue
+        if kind == "dir":
+            replacement = [
+                (existing, existing_kind)
+                for existing, existing_kind in replacement
+                if not (existing_kind == "file" and existing.startswith(root + "/"))
+            ]
+        kept = replacement + [(root, kind)]
+    kept = sorted(kept, key=lambda item: item[0])
+    return [{"path": root, "kind": kind} for root, kind in kept]
+
+
+def _infer_open_thoughts_solution_paths(
+    task_root: Path,
+    *,
+    instruction: str,
+    tomllib_data: dict[str, Any],
+    dockerfile_text: str,
+    tests_dir: Path,
+    solution_dir: Path | None,
+    cfg: dict[str, Any],
+    protected: list[str],
+    paths_overlap: Any,
+) -> list[dict[str, Any]]:
+    del task_root, tomllib_data  # kept in signature for future task.toml hints
+    configured = cfg.get("default_solution_paths", list(_OPEN_THOUGHTS_DEFAULT_SOLUTION_PATHS))
+    if configured is None:
+        configured = []
+    if not isinstance(configured, list) or not all(isinstance(p, str) for p in configured):
+        raise DataError("open_thoughts.default_solution_paths 必须是字符串列表")
+    candidates: list[tuple[str, str]] = []
+    for path in configured:
+        norm = posixpath.normpath(path)
+        if not norm.startswith("/") or norm == "/":
+            raise DataError(f"open_thoughts.default_solution_paths 含非法绝对路径: {path!r}")
+        kind = "file" if _looks_like_file_path(norm) else "dir"
+        candidates.append((norm, kind))
+    workdir = _dockerfile_workdir(dockerfile_text)
+    if workdir:
+        candidates.append((workdir, "dir"))
+    texts = [instruction, dockerfile_text]
+    if solution_dir is not None:
+        for path in sorted(solution_dir.rglob("*")):
+            if path.is_file() and not path.is_symlink():
+                try:
+                    texts.append(path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError):
+                    continue
+    for path in sorted(tests_dir.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            try:
+                texts.append(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                continue
+    for text in texts:
+        for match in _ABS_PATH_RE.finditer(text):
+            raw = match.group(0).rstrip(".,:;)]}'\"")
+            if not raw or any(ch in raw for ch in "$*?[]{}<>|`"):
+                continue
+            norm = posixpath.normpath(raw)
+            if not norm.startswith("/") or norm.startswith("//"):
+                continue
+            inferred = _ot_root_for_path(norm, protected=protected, paths_overlap=paths_overlap)
+            if inferred is not None:
+                candidates.append(inferred)
+    merged = _merge_solution_roots(candidates, protected=protected, paths_overlap=paths_overlap)
+    if not merged:
+        raise DataError("无法为 OpenThoughts 任务推断任何合法的 solution_paths")
+    return merged
+
+
+def _collect_open_thoughts_workload_files(
+    tests_dir: Path,
+    *,
+    max_payload_bytes: int,
+) -> list[dict[str, str]]:
+    files: list[dict[str, str]] = []
+    total = 0
+    for path in sorted(tests_dir.rglob("*")):
+        if path.is_symlink():
+            raise DataError(f"OpenThoughts tests 含软链（拒绝）: {path}")
+        if not path.is_file():
+            continue
+        rel = path.relative_to(tests_dir).as_posix()
+        if "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".pyo")):
+            continue
+        content = path.read_bytes()
+        if b"\x00" in content:
+            raise DataError(f"OpenThoughts tests 含二进制文件（拒绝）: {rel}")
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise DataError(f"OpenThoughts tests 不是 UTF-8 文本: {rel}") from exc
+        total += len(content)
+        if total > max_payload_bytes:
+            raise DataError(f"OpenThoughts tests 载荷超过上限 {max_payload_bytes} 字节")
+        files.append({"path": f"tests/{rel}", "content": text})
+    if not files:
+        raise DataError(f"OpenThoughts tests 目录为空: {tests_dir}")
+    return files
+
+
+def _open_thoughts_oracle_script(solution_dir: Path | None, *, workdir: str | None) -> str | None:
+    if solution_dir is None:
+        return None
+    solve = _first_existing(solution_dir, ("solve.sh", "run.sh", "solution.sh"))
+    if solve is None:
+        return None
+    entries: list[tuple[str, bytes]] = []
+    for path in sorted(solution_dir.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(solution_dir).as_posix()
+        if rel.startswith("../") or "/../" in rel or rel.startswith("/"):
+            continue
+        entries.append((rel, path.read_bytes()))
+    lines = [
+        "set -eu",
+        'OT_SOLUTION_DIR="$(mktemp -d)"',
+        "export OT_SOLUTION_DIR",
+    ]
+    if workdir:
+        lines.append(f"export OT_WORKDIR={shlex.quote(workdir)}")
+    for rel, content in entries:
+        parent = posixpath.dirname(rel)
+        if parent:
+            lines.append(f"mkdir -p $OT_SOLUTION_DIR/{shlex.quote(parent)}")
+        encoded = base64.b64encode(content).decode("ascii")
+        lines.append(f"printf '%s' '{encoded}' | base64 -d > $OT_SOLUTION_DIR/{shlex.quote(rel)}")
+    solve_rel = solve.relative_to(solution_dir).as_posix()
+    lines.append(f'/bin/bash "$OT_SOLUTION_DIR"/{shlex.quote(solve_rel)}')
+    return "\n".join(lines) + "\n"
+
+
+def _load_open_thoughts_base_images(cfg: dict[str, Any], infra_root: Path) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    base_images = cfg.get("base_images")
+    if isinstance(base_images, dict):
+        for key, value in base_images.items():
+            if isinstance(key, str) and isinstance(value, str) and value.strip():
+                mapping[key] = value.strip()
+    file_value = cfg.get("base_images_file")
+    if file_value:
+        path = Path(str(file_value)).expanduser()
+        if not path.is_absolute():
+            path = infra_root / path
+        if not path.is_file():
+            raise DataError(f"open_thoughts.base_images_file 不存在: {path}")
+        import yaml
+
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(loaded, dict):
+            raise DataError(f"{path}: base_images_file 必须是 mapping")
+        for key, value in loaded.items():
+            if isinstance(key, str) and isinstance(value, str) and value.strip():
+                mapping[key] = value.strip()
+    return mapping
+
+
+def _open_thoughts_base_image(
+    cfg: dict[str, Any],
+    *,
+    task_id: str,
+    dockerfile_path: Path | None,
+    image_map: dict[str, str],
+) -> str:
+    dockerfile_sha = ""
+    if dockerfile_path is not None and dockerfile_path.is_file():
+        dockerfile_sha = hashlib.sha256(dockerfile_path.read_bytes()).hexdigest()
+    for key in (task_id, dockerfile_sha, f"sha256:{dockerfile_sha}" if dockerfile_sha else ""):
+        if key and key in image_map:
+            return image_map[key]
+    base_image = cfg.get("base_image")
+    if isinstance(base_image, str) and base_image.strip():
+        return base_image.strip()
+    raise DataError(
+        f"OpenThoughts 任务 {task_id!r} 没有 base_image：请在 recipe 设置 base_image（@sha256 digest），"
+        "或用 base_images / base_images_file 按 task_id / Dockerfile sha256 映射。"
+    )
+
+
+def _build_open_thoughts_rows(
+    name: str,
+    cfg: dict[str, Any],
+    infra_root: Path,
+    raw_root: Path,
+) -> list[dict[str, Any]]:
+    """Convert extracted OpenThoughts Harbor tasks into terminal_cleanroom rows."""
+    episode, runtime = _terminal_cleanroom_runtime(infra_root)
+    try:
+        episode.verify_runtime_ready(runtime)
+    except episode.IntegrityError as exc:
+        raise DataError(f"{name}: terminal_cleanroom 运行时配置未就绪: {exc}") from exc
+    tc = episode.tc
+    verifier_id = str(cfg.get("verifier_id", "open_thoughts_workload"))
+    verifier_entry = runtime.verifiers.get(verifier_id)
+    if not isinstance(verifier_entry, dict) or not verifier_entry.get("version"):
+        raise DataError(f"{name}: bundle 未登记 verifier_id={verifier_id!r}")
+    verifier_version = str(verifier_entry["version"])
+    protected = list(runtime.protected_prefixes)
+
+    local_dir = cfg.get("local_dir")
+    if local_dir:
+        root = Path(str(local_dir)).expanduser()
+        if not root.is_absolute():
+            root = raw_root / root
+    else:
+        root = raw_root / "open_thoughts" / name / "tasks"
+    if not root.is_dir():
+        raise DataError(f"{name}: 找不到 OpenThoughts 任务目录 {root}（先跑 10_fetch_datasets.py）")
+    instruction_files = sorted(
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.name in _OPEN_THOUGHTS_PROMPT_FILES
+    )
+    task_roots = sorted({path.parent for path in instruction_files})
+    if not task_roots:
+        raise DataError(f"{name}: {root} 下没有 instruction.md")
+
+    image_map = _load_open_thoughts_base_images(cfg, infra_root)
+    if not image_map and not (isinstance(cfg.get("base_image"), str) and cfg["base_image"].strip()):
+        raise DataError(
+            f"{name}: 未配置 base_image（必须是 @sha256 digest），也无法从 base_images/base_images_file 解析"
+        )
+    max_payload_bytes = int(cfg.get("max_test_payload_bytes", 1024 * 1024))
+    default_verifier_timeout = float(cfg.get("verifier_timeout", 120))
+    max_verifier_timeout = float(cfg.get("max_verifier_timeout", 600))
+    min_agent_timeout = float(cfg.get("min_agent_timeout", 900))
+    default_agent_timeout = float(cfg.get("default_agent_timeout", 1800))
+    min_runtime_timeout = float(cfg.get("min_runtime_timeout", 1800))
+    runtime_margin = float(cfg.get("runtime_margin", 600))
+
+    rows: list[dict[str, Any]] = []
+    skipped = 0
+    skip_reasons: list[str] = []
+    for task_root in task_roots:
+        if cfg.get("max_instances") is not None and len(rows) >= int(cfg["max_instances"]):
+            break
+        task_id = task_root.relative_to(root).as_posix() or task_root.name
+        prompt_file = _first_existing(task_root, _OPEN_THOUGHTS_PROMPT_FILES)
+        if prompt_file is None:
+            skipped += 1
+            skip_reasons.append("缺少 instruction.md")
+            print(f"[data] WARN {name}: {task_id} 缺少 instruction.md，跳过", flush=True)
+            continue
+        instruction = prompt_file.read_text(encoding="utf-8").strip()
+        if not instruction:
+            skipped += 1
+            skip_reasons.append("instruction 为空")
+            print(f"[data] WARN {name}: {task_id} instruction 为空，跳过", flush=True)
+            continue
+        dockerfile = _first_existing(
+            task_root,
+            ("environment/Dockerfile", "__ENVIRONMENT/Dockerfile", "Dockerfile"),
+        )
+        dockerfile_text = dockerfile.read_text(encoding="utf-8") if dockerfile and dockerfile.is_file() else ""
+        tests_dir = _first_existing_dir(task_root, _OPEN_THOUGHTS_TESTS_DIRS)
+        if tests_dir is None:
+            skipped += 1
+            skip_reasons.append("缺少 tests/ 或 __TESTS/")
+            print(f"[data] WARN {name}: {task_id} 缺少 tests/ 或 __TESTS/，跳过", flush=True)
+            continue
+        try:
+            workload_files = _collect_open_thoughts_workload_files(
+                tests_dir, max_payload_bytes=max_payload_bytes
+            )
+            test_script_rel = next(
+                (
+                    f"tests/{script}"
+                    for script in _OPEN_THOUGHTS_TEST_SCRIPTS
+                    if (tests_dir / script).is_file()
+                ),
+                None,
+            )
+            if test_script_rel is None:
+                raise DataError(f"tests 目录缺少 test.sh/run_tests.sh: {tests_dir}")
+            solution_dir = _first_existing_dir(task_root, _OPEN_THOUGHTS_SOLUTION_DIRS)
+            task_toml = _read_task_toml(_first_existing(task_root, ("task.toml", "TASK.toml")))
+            workdir = _dockerfile_workdir(dockerfile_text)
+            solution_paths = _infer_open_thoughts_solution_paths(
+                task_root,
+                instruction=instruction,
+                tomllib_data=task_toml,
+                dockerfile_text=dockerfile_text,
+                tests_dir=tests_dir,
+                solution_dir=solution_dir,
+                cfg=cfg,
+                protected=protected,
+                paths_overlap=tc.paths_overlap,
+            )
+            base_image = _open_thoughts_base_image(
+                cfg,
+                task_id=task_id,
+                dockerfile_path=dockerfile,
+                image_map=image_map,
+            )
+            if cfg.get("agent_timeout") is not None:
+                agent_timeout = float(cfg["agent_timeout"])
+            else:
+                agent_timeout = max(
+                    _task_toml_timeout(task_toml, "agent", default_agent_timeout),
+                    min_agent_timeout,
+                )
+            verifier_timeout = min(
+                _task_toml_timeout(task_toml, "verifier", default_verifier_timeout),
+                max_verifier_timeout,
+            )
+            runtime_timeout = max(
+                min_runtime_timeout, agent_timeout + verifier_timeout + runtime_margin
+            )
+            test_path = "/" + test_script_rel
+            quoted_test = shlex.quote(test_path)
+            workload_script = (
+                "mkdir -p /logs/verifier; "
+                f"cd /tests && /bin/bash {quoted_test} > /tmp/open_thoughts_test.log 2>&1; "
+                "rc=$?; "
+                "printf '__OPEN_THOUGHTS_REWARD__='; "
+                "if [ -f /logs/verifier/reward.txt ]; then cat /logs/verifier/reward.txt; fi; echo; "
+                "echo __OPEN_THOUGHTS_RC__=$rc; "
+                "tail -c 2000 /tmp/open_thoughts_test.log 2>/dev/null || true"
+            )
+            difficulty = None
+            toml_metadata = task_toml.get("metadata")
+            if isinstance(toml_metadata, dict) and toml_metadata.get("difficulty"):
+                difficulty = str(toml_metadata["difficulty"])
+            elif cfg.get("difficulty"):
+                difficulty = str(cfg["difficulty"])
+            contract: dict[str, Any] = {
+                "version": 1,
+                "verifier_id": verifier_id,
+                "verifier_version": verifier_version,
+                "difficulty": difficulty,
+                "solution_paths": solution_paths,
+                "workload": {
+                    "argv": ["/bin/bash", "-c", workload_script],
+                    "cwd": "/",
+                    "timeout": verifier_timeout,
+                    "files": workload_files,
+                },
+            }
+            oracle = _open_thoughts_oracle_script(
+                solution_dir, workdir=workdir or solution_paths[0]["path"]
+            )
+            metadata: dict[str, Any] = {
+                "instance_id": task_id,
+                "terminal_cleanroom": contract,
+            }
+            if agent_timeout > 0:
+                metadata["agent_timeout"] = float(agent_timeout)
+            if oracle:
+                metadata["oracle_solution"] = oracle
+            task_cfg: dict[str, Any] = {
+                "name": "terminal_cleanroom",
+                "sandbox": {
+                    "image": base_image,
+                    "runtime_timeout": float(runtime_timeout),
+                },
+                "metadata": metadata,
+            }
+            if metadata.get("agent_timeout"):
+                task_cfg["agent"] = {"run_timeout": round(metadata["agent_timeout"])}
+            row = {
+                "prompt": [{"role": "user", "content": instruction}],
+                "extra_info": {"tools_kwargs": {"task": task_cfg}},
+            }
+            validate_terminal_cleanroom_row(row, infra_root=infra_root, episode=episode, runtime=runtime)
+            rows.append(row)
+        except DataError as exc:
+            skipped += 1
+            skip_reasons.append(str(exc))
+            print(f"[data] WARN {name}: {task_id} 跳过: {exc}", flush=True)
+            continue
+    if not rows:
+        first_reason = skip_reasons[0] if skip_reasons else "unknown"
+        raise DataError(
+            f"{name}: 没有可转换的 OpenThoughts 任务（skipped={skipped}）；首个原因: {first_reason}"
+        )
+    print(
+        f"[data] {name}: 转换 {len(rows)} 个 OpenThoughts 任务为 terminal_cleanroom（skipped={skipped}）",
+        flush=True,
+    )
+    return rows
+
+
+# ------------------------------------------------------------------------------------
+# SWE-Gym（SWE-Bench 格式）行构建
+# ------------------------------------------------------------------------------------
+
+
+def _swe_gym_image(instance_id: str, cfg: dict[str, Any]) -> str:
+    template = str(
+        cfg.get("image_template", "xingyaoww/sweb.eval.x86_64.{instance_id}:latest")
+    ).strip()
+    sanitized = instance_id.lower().replace("__", "_s_")
+    return template.format(instance_id=sanitized)
+
+
+def _swe_gym_to_row(sample: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    instance_id = sample.get("instance_id")
+    repo = sample.get("repo")
+    base_commit = sample.get("base_commit")
+    problem = sample.get("problem_statement")
+    for key, value in (
+        ("instance_id", instance_id),
+        ("repo", repo),
+        ("base_commit", base_commit),
+        ("problem_statement", problem),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise DataError(f"swe_gym 行缺少 {key}: instance_id={instance_id!r}")
+    metadata: dict[str, Any] = {}
+    for key, value in sample.items():
+        if key in {"FAIL_TO_PASS", "PASS_TO_PASS"}:
+            if isinstance(value, (list, tuple)):
+                metadata[key] = json.dumps(list(value), ensure_ascii=False)
+            elif isinstance(value, str):
+                metadata[key] = value
+            elif value is None:
+                metadata[key] = "[]"
+            else:
+                raise DataError(f"swe_gym {key} 类型非法: {type(value).__name__}")
+        elif value is not None:
+            metadata[key] = value
+    metadata["instance_id"] = instance_id.strip()
+    metadata["repo"] = repo.strip()
+    metadata["base_commit"] = base_commit.strip()
+    metadata["problem_statement"] = problem
+    task_cfg = {
+        "name": "swe_bench",
+        "sandbox": {
+            "image": _swe_gym_image(instance_id.strip(), cfg),
+            "runtime_timeout": float(cfg.get("runtime_timeout", 7200)),
+        },
+        "metadata": metadata,
+    }
+    return {
+        "prompt": [{"role": "user", "content": problem}],
+        "extra_info": {"tools_kwargs": {"task": task_cfg}},
+    }
+
+
+def _load_hf_parquet_rows(
+    repo_id: str,
+    *,
+    revision: str | None,
+    split: str | None,
+) -> list[dict[str, Any]]:
+    from huggingface_hub import snapshot_download
+
+    try:
+        snapshot = Path(
+            snapshot_download(repo_id=repo_id, repo_type="dataset", revision=revision)
+        )
+    except Exception:  # noqa: BLE001 - 离线集群回退到 fetch 已写入的 HF 缓存
+        snapshot = Path(
+            snapshot_download(
+                repo_id=repo_id,
+                repo_type="dataset",
+                revision=revision,
+                local_files_only=True,
+            )
+        )
+    parquet_files = sorted(snapshot.rglob("*.parquet"))
+    if not parquet_files:
+        raise DataError(f"{repo_id}: snapshot {snapshot} 下没有 parquet 文件")
+    import pyarrow.parquet as pq
+
+    rows: list[dict[str, Any]] = []
+    for path in parquet_files:
+        table = pq.read_table(path)
+        names = set(table.column_names)
+        if split is not None and "split" in names:
+            table = table.filter(table["split"] == str(split))
+        rows.extend(table.to_pylist())
+    return rows
+
+
+def _build_swe_gym_rows(name: str, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    repo_id = cfg.get("repo_id")
+    if not isinstance(repo_id, str) or not repo_id:
+        raise DataError(f"{name}: 缺少 repo_id")
+    max_instances = cfg.get("max_instances")
+    rows = _load_hf_parquet_rows(
+        repo_id,
+        revision=cfg.get("revision"),
+        split=cfg.get("split", "train"),
+    )
+    built: list[dict[str, Any]] = []
+    for sample in rows:
+        built.append(_swe_gym_to_row(sample, cfg))
+        if max_instances is not None and len(built) >= int(max_instances):
+            break
+    print(f"[data] {name}: 载入 {len(built)} 个 SWE-Gym 任务（{repo_id}）", flush=True)
+    return built
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -210,6 +878,139 @@ def _validate_row(row: dict[str, Any], allowed_names: set[str]) -> str:
     if len(prompt) > 2:
         raise DataError(f"[{name}] 数据集 prompt 至多 system+user 两条（hermes/claude_code 限制）")
     return name
+
+
+def _load_sibling_module(module_name: str, filename: str):
+    """Import a sibling script even when scripts/ is not on sys.path (tests load by path)."""
+    import importlib.util
+
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        path = Path(__file__).resolve().with_name(filename)
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        if spec is None or spec.loader is None:
+            raise
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+
+def _terminal_cleanroom_runtime(infra_root: Path):
+    episode = _load_sibling_module("terminal_cleanroom_episode", "terminal_cleanroom_episode.py")
+    runtime = episode.load_runtime_config(infra_root)
+    return episode, runtime
+
+
+def validate_terminal_cleanroom_row(
+    row: dict[str, Any],
+    *,
+    infra_root: Path,
+    episode: Any | None = None,
+    runtime: Any | None = None,
+) -> Any:
+    """Validate a terminal_cleanroom row against the trusted contract/config."""
+    if episode is None or runtime is None:
+        episode, runtime = _terminal_cleanroom_runtime(infra_root)
+    task = _task_of(row)
+    metadata = task.get("metadata") or {}
+    raw_contract = metadata.get("terminal_cleanroom")
+    try:
+        contract = episode.tc.validate_contract(
+            raw_contract,
+            protected_prefixes=runtime.protected_prefixes,
+            known_verifiers=runtime.verifiers,
+            limits=runtime.limits,
+        )
+    except episode.tc.ContractError as exc:
+        raise DataError(f"terminal_cleanroom 契约非法: {exc}") from exc
+    image = (task.get("sandbox") or {}).get("image")
+    try:
+        episode._check_base_image(image, runtime)
+    except episode.IntegrityError as exc:
+        raise DataError(f"terminal_cleanroom base image 非法: {exc}") from exc
+    try:
+        version, _path, _content = episode.resolve_bundle_script(runtime, "verifiers", contract.verifier_id)
+        if version != contract.verifier_version:
+            raise DataError(
+                f"verifier 版本不匹配: 契约 {contract.verifier_version!r} vs bundle {version!r}"
+            )
+        if contract.initial_setup_ref:
+            episode.resolve_bundle_script(runtime, "setups", contract.initial_setup_ref)
+    except episode.IntegrityError as exc:
+        raise DataError(f"terminal_cleanroom bundle 引用非法: {exc}") from exc
+    oracle = metadata.get("oracle_solution")
+    if oracle is not None and (not isinstance(oracle, str) or not oracle.strip()):
+        raise DataError("terminal_cleanroom metadata.oracle_solution 必须是非空字符串或省略")
+    return contract
+
+
+def _build_terminal_cleanroom_rows(name: str, cfg: dict[str, Any], infra_root: Path) -> list[dict[str, Any]]:
+    """Load authored task directories (``<local_dir>/*/task.yaml``) into uni-agent rows."""
+    import yaml
+
+    episode, runtime = _terminal_cleanroom_runtime(infra_root)
+    try:
+        episode.verify_runtime_ready(runtime)
+    except episode.IntegrityError as exc:
+        raise DataError(f"{name}: terminal_cleanroom 运行时配置未就绪: {exc}") from exc
+
+    base_dir = Path(str(cfg.get("local_dir", "terminal_cleanroom_tasks")))
+    if not base_dir.is_absolute():
+        base_dir = infra_root / base_dir
+    if not base_dir.is_dir():
+        raise DataError(f"{name}: 找不到任务目录 {base_dir}")
+    task_files = sorted(base_dir.glob("*/task.yaml"))
+    if not task_files:
+        raise DataError(f"{name}: {base_dir} 下没有 */task.yaml")
+
+    rows: list[dict[str, Any]] = []
+    for task_file in task_files:
+        spec = yaml.safe_load(task_file.read_text(encoding="utf-8"))
+        if not isinstance(spec, dict):
+            raise DataError(f"{task_file}: task.yaml 必须是 mapping")
+        instance_id = spec.get("instance_id") or task_file.parent.name
+        prompt_spec = spec.get("prompt") or {}
+        if not isinstance(prompt_spec, dict) or not isinstance(prompt_spec.get("user"), str):
+            raise DataError(f"{task_file}: prompt 需要 system? + user 文本")
+        prompt: list[dict[str, str]] = []
+        if prompt_spec.get("system"):
+            prompt.append({"role": "system", "content": str(prompt_spec["system"])})
+        prompt.append({"role": "user", "content": str(prompt_spec["user"])})
+        base_image = spec.get("base_image")
+        contract = spec.get("contract")
+        metadata: dict[str, Any] = {
+            "instance_id": str(instance_id),
+            "terminal_cleanroom": contract,
+        }
+        if spec.get("agent_timeout") is not None:
+            timeout = spec["agent_timeout"]
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                raise DataError(f"{task_file}: agent_timeout 必须是正数")
+            metadata["agent_timeout"] = float(timeout)
+        if spec.get("oracle_solution") is not None:
+            metadata["oracle_solution"] = str(spec["oracle_solution"])
+        task_cfg: dict[str, Any] = {
+            "name": "terminal_cleanroom",
+            "sandbox": {
+                "image": base_image,
+                "runtime_timeout": float(spec.get("runtime_timeout", 7200)),
+            },
+            "metadata": metadata,
+        }
+        if metadata.get("agent_timeout"):
+            task_cfg["agent"] = {"run_timeout": round(metadata["agent_timeout"])}
+        row = {
+            "prompt": prompt,
+            "extra_info": {"tools_kwargs": {"task": task_cfg}},
+        }
+        validate_terminal_cleanroom_row(row, infra_root=infra_root, episode=episode, runtime=runtime)
+        rows.append(row)
+        if cfg.get("max_instances") is not None and len(rows) >= int(cfg["max_instances"]):
+            break
+    print(f"[data] {name}: 载入 {len(rows)} 个 terminal_cleanroom 任务（{base_dir}）", flush=True)
+    return rows
 
 
 def _terminal_bench_allows_internet(task: dict[str, Any]) -> bool:
@@ -484,6 +1285,7 @@ def main() -> int:
         raise DataError("需要 --out-dir 或环境变量 DATA_DIR（必须落在共享存储）")
 
     recipe = _load_recipe(Path(args.recipe))
+    infra_root = Path(__file__).resolve().parents[1]
     seed = args.seed if args.seed is not None else int(recipe.get("seed", 0))
     rng = random.Random(seed)
     out_dir = Path(args.out_dir).expanduser()
@@ -500,7 +1302,7 @@ def main() -> int:
     if not enabled:
         raise DataError("recipe 里没有任何 enabled 的数据集")
     allowed_names = {str(cfg["task"]) for cfg in enabled.values()}
-    task_config_names = _task_config_names(Path(__file__).resolve().parents[1])
+    task_config_names = _task_config_names(infra_root)
     missing_entries = sorted(allowed_names - task_config_names)
     if missing_entries:
         raise DataError(
@@ -517,6 +1319,12 @@ def main() -> int:
         try:
             if cfg.get("kind") == "harbor":
                 rows = _build_terminal_bench_rows(name, cfg, args.uni_agent_root or None, raw_root)
+            elif cfg.get("kind") == "terminal_cleanroom":
+                rows = _build_terminal_cleanroom_rows(name, cfg, infra_root)
+            elif cfg.get("kind") == "open_thoughts":
+                rows = _build_open_thoughts_rows(name, cfg, infra_root, raw_root)
+            elif cfg.get("builder") == "swe_gym":
+                rows = _build_swe_gym_rows(name, cfg)
             else:
                 rows = _build_hf_rows(name, cfg, args.uni_agent_root or None, raw_root)
         except DataError:
@@ -552,6 +1360,10 @@ def main() -> int:
         rows = raw_rows[name]
         role = cfg.get("role", "train")
         if role == "both":
+            if cfg.get("kind") != "harbor":
+                raise DataError(
+                    f"{name}: role=both 只支持 terminal_bench(harbor)；terminal_cleanroom 请用 role=train/eval"
+                )
             kept, dropped_net, dropped_short, timeouts = _prepare_terminal_bench_rows(
                 rows,
                 allowed_names=allowed_names,

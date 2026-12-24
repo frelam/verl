@@ -18,6 +18,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -149,6 +151,160 @@ def fetch_harbor(name: str, cfg: dict[str, Any], harbor_root: Path) -> dict[str,
     return record
 
 
+def _extract_task_tar_gz(blob: bytes, dest: Path) -> int:
+    """Safely extract one gzip-compressed Harbor task directory.
+
+    Only regular files/dirs are accepted; absolute paths, ``..`` escapes, symlinks,
+    hardlinks and special entries fail loudly (the tar came from a remote dataset
+    bundle and must not be able to write outside ``dest``).
+    """
+    if not isinstance(blob, (bytes, bytearray)) or not blob:
+        raise FetchError("task_binary 为空或不是 bytes")
+    try:
+        archive = tarfile.open(fileobj=io.BytesIO(bytes(blob)), mode="r:gz")
+    except (tarfile.TarError, OSError) as exc:
+        raise FetchError(f"task_binary 不是合法 gzip tar: {exc}") from exc
+    extracted = 0
+    total_bytes = 0
+    with archive:
+        for member in archive:
+            name = member.name.replace("\\", "/")
+            while name.startswith("./"):
+                name = name[2:]
+            name = name.rstrip("/")
+            if not name or name == ".":
+                continue
+            parts = name.split("/")
+            if (
+                name.startswith("/")
+                or any(part in {"", ".", ".."} for part in parts)
+                or member.issym()
+                or member.islnk()
+                or not (member.isreg() or member.isdir())
+            ):
+                raise FetchError(f"task_binary 包含非法条目: {member.name!r}")
+            target = dest.joinpath(*parts)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            handle = archive.extractfile(member)
+            if handle is None:
+                raise FetchError(f"无法读取 task_binary 条目: {member.name!r}")
+            content = handle.read()
+            total_bytes += len(content)
+            if total_bytes > 512 * 1024 * 1024:
+                raise FetchError("单个 task_binary 解压后超过 512MiB 上限")
+            target.write_bytes(content)
+            os.chmod(target, int(member.mode or 0o644) & 0o777)
+            extracted += 1
+    return extracted
+
+
+def _open_thoughts_task_root(extracted: Path) -> Path | None:
+    """Find the directory that holds instruction.md (bundle may wrap it in a top dir)."""
+    if (extracted / "instruction.md").is_file():
+        return extracted
+    matches = sorted(path.parent for path in extracted.rglob("instruction.md"))
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def fetch_open_thoughts(name: str, cfg: dict[str, Any], raw_root: Path) -> dict[str, Any]:
+    """Download open-thoughts/OpenThoughts-Agent-v1-RL and unpack task bundles.
+
+    The HF parquet stores one row per task (``path`` + gzip-compressed Harbor task
+    directory in ``task_binary``). We materialize plain directories under
+    ``raw/open_thoughts/<dataset>/tasks/<path>/`` so the prepare step can convert
+    each into a clean-room ``terminal_cleanroom`` row.
+    """
+    from huggingface_hub import HfApi, snapshot_download
+
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as exc:  # pragma: no cover - environment issue
+        raise FetchError("读取 OpenThoughts parquet 需要 pyarrow（pip install pyarrow）") from exc
+
+    repo_id = cfg["repo_id"]
+    revision = cfg.get("revision")
+    api = HfApi()
+    info = api.dataset_info(repo_id, revision=revision)
+    resolved = info.sha
+    snapshot = Path(
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type="dataset",
+            revision=resolved,
+        )
+    )
+    parquet_files = sorted(snapshot.rglob("*.parquet"))
+    if not parquet_files:
+        raise FetchError(f"{name}: snapshot {snapshot} 下没有 parquet 文件")
+
+    out_base = raw_root / "open_thoughts" / name
+    stage = out_base / f".tasks.tmp-{os.getpid()}"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+    task_count = 0
+    dockerfile_hashes: dict[str, str] = {}
+    try:
+        for parquet_path in parquet_files:
+            table = pq.read_table(parquet_path, columns=["path", "task_binary"])
+            rows = table.to_pylist()
+            for row in rows:
+                rel = row.get("path")
+                if not isinstance(rel, str) or not rel.strip():
+                    raise FetchError(f"{name}: 行缺少 path: {parquet_path.name}")
+                rel = rel.strip().replace("\\", "/").rstrip("/")
+                parts = rel.split("/")
+                if rel.startswith("/") or any(part in {"", ".", ".."} for part in parts):
+                    raise FetchError(f"{name}: path 非法: {rel!r}")
+                dest = stage.joinpath(*parts)
+                dest.mkdir(parents=True, exist_ok=True)
+                _extract_task_tar_gz(row.get("task_binary"), dest)
+                task_root = _open_thoughts_task_root(dest)
+                if task_root is None:
+                    raise FetchError(f"{name}: {rel} 中找不到唯一的 instruction.md")
+                for candidate in (
+                    task_root / "environment" / "Dockerfile",
+                    task_root / "__ENVIRONMENT" / "Dockerfile",
+                    task_root / "Dockerfile",
+                ):
+                    if candidate.is_file():
+                        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+                        dockerfile_hashes.setdefault(
+                            digest, candidate.relative_to(stage).as_posix()
+                        )
+                        break
+                task_count += 1
+        if task_count == 0:
+            raise FetchError(f"{name}: parquet 里没有任务")
+        tasks_dir = out_base / "tasks"
+        if tasks_dir.exists():
+            shutil.rmtree(tasks_dir)
+        stage.rename(tasks_dir)
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+    card = getattr(info, "card_data", None) or {}
+    license_value = cfg.get("license") or (card.get("license") if isinstance(card, dict) else None)
+    return {
+        "kind": "open_thoughts",
+        "repo_id": repo_id,
+        "requested_revision": revision,
+        "resolved_revision": resolved,
+        "local_path": str(out_base / "tasks"),
+        "tasks": task_count,
+        "bytes": _dir_bytes(out_base / "tasks"),
+        "license": license_value,
+        # sha256 -> 一个使用该 Dockerfile 的任务内相对路径，供集群构建并 pin base_image
+        "dockerfiles": dict(sorted(dockerfile_hashes.items())),
+    }
+
+
 def fetch_scripts(name: str, cfg: dict[str, Any], scripts_root: Path) -> dict[str, Any]:
     scripts = cfg.get("scripts") or {}
     archive_url = scripts.get("archive")
@@ -224,6 +380,22 @@ def main() -> int:
                 manifest["datasets"][name] = fetch_hf(name, cfg, raw_root)
             elif kind == "harbor":
                 manifest["datasets"][name] = fetch_harbor(name, cfg, harbor_root)
+            elif kind == "open_thoughts":
+                manifest["datasets"][name] = fetch_open_thoughts(name, cfg, raw_root)
+            elif kind == "terminal_cleanroom":
+                local_dir = Path(str(cfg.get("local_dir", "terminal_cleanroom_tasks")))
+                if not local_dir.is_absolute():
+                    local_dir = Path(__file__).resolve().parents[1] / local_dir
+                task_files = sorted(local_dir.glob("*/task.yaml"))
+                if not task_files:
+                    raise FetchError(f"{name}: 找不到 authored 任务 {local_dir}/*/task.yaml")
+                manifest["datasets"][name] = {
+                    "kind": "terminal_cleanroom",
+                    "source": "local",
+                    "local_path": str(local_dir),
+                    "tasks": len(task_files),
+                    "bytes": _dir_bytes(local_dir),
+                }
             else:
                 raise FetchError(f"{name}: 不支持的 kind={kind!r}")
             if cfg.get("scripts"):
